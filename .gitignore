@@ -1,10 +1,10 @@
-# 動画と、そこから作ったデータ（容量が大きく、顔が写っているため）
+# 資料データ
 data/raw/
 data/csv/
+data/15fpsRaw/
+docs/
 
-# Pythonが自動で作るファイル
+#自動で作られるファイル
 __pycache__/
 *.pyc
-
-# macOSが自動で作るファイル
 .DS_Store

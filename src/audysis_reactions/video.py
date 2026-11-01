@@ -3,12 +3,17 @@ import math
 import subprocess
 from pathlib import Path
 import cv2
+import numpy as np
 import mediapipe as mp
 import pandas as pd
 from mediapipe.tasks.python import vision, BaseOptions
 MODEL_PATH = "models/mediaPipeModels/face_landmarker.task"
-OUTPUT_15FPS_DIR = Path("data/15fpsRaw")
-#変換行列の縦の列(0〜3列目)の名前
+OUTPUT_30FPS_DIR = Path("data/30fpsRaw")
+#CSVの保存先
+NORMALIZE_CSV_DIR = Path.home() / "Downloads" / "normalizeCSVs"
+#比較する前フレーム
+SPEED_FRAMES = 1
+#変換行列の名前
 HEAD_AXES = ["side", "up", "front", "pos"]
 POINTS = {
     #頭(全体)の特徴点
@@ -55,17 +60,17 @@ def get_video_info(path: str) -> dict:
     "video_now_time": video_now_time
   }
 
-#動画を15fpsに変換し、保存する。
-def convert_15fps(path: str) -> Path:
+#動画を30fpsに変換し、保存する。
+def convert_30fps(path: str, output_dir: Path = OUTPUT_30FPS_DIR) -> Path:
 
   input_path = Path(path)
-  output_path = OUTPUT_15FPS_DIR / (input_path.stem + "15fps.mp4")
-  OUTPUT_15FPS_DIR.mkdir(parents = True, exist_ok = True)
+  output_path = output_dir / (input_path.stem + "30fps.mp4")
+  output_dir.mkdir(parents = True, exist_ok = True)
 
   command = [
     "ffmpeg", "-y",
     "-i", str(input_path),
-    "-vf", "fps=15",
+    "-vf", "fps=30",
     "-c:v", "libx264",
     "-c:a", "copy",
     str(output_path)
@@ -108,11 +113,52 @@ def detect_face(frame, landmarker, timestamp) -> tuple[list[dict] | None, list |
       point = {
         "x": pixel_x / short_side,
         "y": pixel_y / short_side,
-        "z": pixel_z / short_side
+        "z": pixel_z / short_side,
+        "pixel_x": pixel_x,
+        "pixel_y": pixel_y,
+        "pixel_z": pixel_z
        }
       result_face_landmarks.append(point)
 
   return result_face_landmarks, matrix
+
+def calc_eye_origin(landmarks: list[dict]) -> dict:
+
+  right_eye = landmarks[33]#右目尻
+  left_eye = landmarks[263]#左目尻
+
+  return {
+    "x": (right_eye["pixel_x"] + left_eye["pixel_x"]) / 2,
+    "y": (right_eye["pixel_y"] + left_eye["pixel_y"]) / 2,
+    "z": (right_eye["pixel_z"] + left_eye["pixel_z"]) / 2
+  }
+  
+#原点から距離を計算する
+def calc_eye_distance(landmarks: list[dict]) -> float:
+
+  right_eye = landmarks[33]#右目尻
+  left_eye = landmarks[263]#左目尻
+
+  diff_x = right_eye["pixel_x"] - left_eye["pixel_x"]
+  diff_y = right_eye["pixel_y"] - left_eye["pixel_y"]
+  diff_z = right_eye["pixel_z"] - left_eye["pixel_z"]
+
+  return math.sqrt(diff_x ** 2 + diff_y ** 2 + diff_z ** 2)
+
+#ヒストグラムで最頻値を求める
+def calc_mode(values: list[float]) -> float:
+
+  values = np.array(values)
+  bin_width = np.median(values) * 0.01
+
+  min_value = values.min()
+  bin_count = int((values.max() - min_value) / bin_width) + 1
+  bin_edges = min_value + bin_width * np.arange(bin_count + 1)
+
+  counts, _ = np.histogram(values, bins = bin_edges)
+  top_bin = np.argmax(counts)
+
+  return (bin_edges[top_bin] + bin_edges[top_bin + 1]) / 2
 
 #変換行列から頭の角度を計算する
 def calc_head_angles(matrix) -> dict:
@@ -125,6 +171,31 @@ def calc_head_angles(matrix) -> dict:
 
   return {"pitch": pitch, "yaw": yaw, "roll": roll}
 
+#速度を計算する
+def calc_speed(values: pd.Series, timestamps: pd.Series) -> pd.Series:
+
+  values = values.astype(float)
+  value_diff = values - values.shift(SPEED_FRAMES)
+  time_diff = (timestamps - timestamps.shift(SPEED_FRAMES)) / 1000
+
+  return value_diff / time_diff
+
+#位置・角度の速度を列として追加する
+def add_speeds(df: pd.DataFrame) -> pd.DataFrame:
+
+  target_columns = []
+  for name in POINTS.values():
+    target_columns += [name + "_x_norm", name + "_y_norm", name + "_z_norm"]
+  target_columns += ["pitch", "yaw", "roll"]
+  target_columns += ["origin_x", "origin_y", "depth"]
+
+  speeds = {}
+  for col in target_columns:
+    speed_name = col.replace("_norm", "") + "_speed"
+    speeds[speed_name] = calc_speed(df[col], df["timestamp_ms"])
+
+  return pd.concat([df, pd.DataFrame(speeds)], axis = 1)
+
 #各フレームに分け、CSV出力をする
 def extract_timeseries(path:str) -> pd.DataFrame:
 
@@ -134,8 +205,9 @@ def extract_timeseries(path:str) -> pd.DataFrame:
   else:
     fps = cap.get(cv2.CAP_PROP_FPS)
 
-  frame_index = 0
+  frame_index = 1
   rows = []
+  face_height_depth_values = []
 
   with create_landmarker() as landmarker:
     while True:
@@ -143,10 +215,16 @@ def extract_timeseries(path:str) -> pd.DataFrame:
       if not ret:
         break
         
-      timestamp = int(frame_index * 1000 / fps)
+      timestamp = int((frame_index - 1) * 1000 / fps)
+      short_side = min(frame.shape[:2])
       landmarks, matrix = detect_face(frame, landmarker, timestamp)
       row = {"frame": frame_index, "timestamp_ms": timestamp, "face_detected": landmarks is not None}
-      
+
+      #動画の幅と高さ(ピクセル)
+      video_height, video_width = frame.shape[:2]
+      row["video_width"] = video_width
+      row["video_height"] = video_height
+
       for index, name in POINTS.items(): 
         if landmarks is None:
           row[name + "_x"] = None
@@ -176,16 +254,55 @@ def extract_timeseries(path:str) -> pd.DataFrame:
         row["yaw"] = angles["yaw"]
         row["roll"] = angles["roll"]
 
+      #奥行きの正規化を行う
       if matrix is None:
         row["depth"] = None
       else:
-        row["depth"] = abs(matrix[2][3])
-        
+        row["depth"] = abs(matrix[2][3]) * short_side / video_height
+
+      #位置の正規化
+      if landmarks is not None:
+        origin = calc_eye_origin(landmarks)
+        eye_distance = calc_eye_distance(landmarks)
+
+        depth = row["depth"]
+        face_height = landmarks[152]["pixel_y"] - landmarks[10]["pixel_y"]#あご-額で
+        face_height_depth_values.append(face_height * depth)
+        y_scale = calc_mode(face_height_depth_values) / depth
+
+      for index, name in POINTS.items():
+        if landmarks is None:
+          row[name + "_x_norm"] = None
+          row[name + "_y_norm"] = None
+          row[name + "_z_norm"] = None
+        else:
+          row[name + "_x_norm"] = (landmarks[index]["pixel_x"] - origin["x"]) / eye_distance
+          row[name + "_y_norm"] = (landmarks[index]["pixel_y"] - origin["y"]) / y_scale
+          row[name + "_z_norm"] = (landmarks[index]["pixel_z"] - origin["z"]) / eye_distance
+
+      #原点の正規化
+      if landmarks is None:
+        row["origin_x"] = None
+        row["origin_y"] = None
+      else:
+        row["origin_x"] = origin["x"] / short_side
+        row["origin_y"] = origin["y"] / short_side
+
       frame_index += 1
       rows.append(row)
 
   cap.release()
-  return pd.DataFrame(rows)
+  df = pd.DataFrame(rows)
+  return add_speeds(df)
+
+#"動画名-normalize.csv"として保存する
+def save_normalize_csv(df: pd.DataFrame, video_name: str) -> Path:
+
+  NORMALIZE_CSV_DIR.mkdir(parents = True, exist_ok = True)
+  output_path = NORMALIZE_CSV_DIR / (Path(video_name).stem + "-normalize.csv")
+  df.to_csv(output_path, index = False)
+
+  return output_path
 
 
 

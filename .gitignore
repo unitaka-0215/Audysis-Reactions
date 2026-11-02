@@ -1,7 +1,5 @@
 # 資料データ
-data/raw/
-data/csv/
-data/15fpsRaw/
+data/
 docs/
 
 #自動で作られるファイル

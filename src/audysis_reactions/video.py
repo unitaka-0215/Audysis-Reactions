@@ -12,9 +12,11 @@ OUTPUT_30FPS_DIR = Path("data/30fpsRaw")
 #CSVの保存先
 NORMALIZE_CSV_DIR = Path.home() / "Downloads" / "normalizeCSVs"
 #比較する前フレーム
-SPEED_FRAMES = 1
+SPEED_FRAMES = 2
 #変換行列の名前
 HEAD_AXES = ["side", "up", "front", "pos"]
+#successがFalseのコマでも値を残す列
+KEEP_COLUMNS = ["frame", "timestamp_ms", "success"]
 POINTS = {
     #頭(全体)の特徴点
     1: "nose", 10: "forehead", 152: "chin", 168: "nose_bridge",
@@ -60,7 +62,7 @@ def get_video_info(path: str) -> dict:
     "video_now_time": video_now_time
   }
 
-#動画を30fpsに変換し、保存する。
+#動画を30fpsに変換・保存する。
 def convert_30fps(path: str, output_dir: Path = OUTPUT_30FPS_DIR) -> Path:
 
   input_path = Path(path)
@@ -218,7 +220,7 @@ def extract_timeseries(path:str) -> pd.DataFrame:
       timestamp = int((frame_index - 1) * 1000 / fps)
       short_side = min(frame.shape[:2])
       landmarks, matrix = detect_face(frame, landmarker, timestamp)
-      row = {"frame": frame_index, "timestamp_ms": timestamp, "face_detected": landmarks is not None}
+      row = {"frame": frame_index, "timestamp_ms": timestamp, "success": landmarks is not None}
 
       #動画の幅と高さ(ピクセル)
       video_height, video_width = frame.shape[:2]
@@ -295,11 +297,23 @@ def extract_timeseries(path:str) -> pd.DataFrame:
   df = pd.DataFrame(rows)
   return add_speeds(df)
 
-#"動画名-normalize.csv"として保存する
+#successがFalseのコマの値を0にする
+def blank_failed_frames(df: pd.DataFrame) -> pd.DataFrame:
+
+  df = df.copy()
+  failed = df["success"] == False
+  
+  blank_columns = [col for col in df.columns if col not in KEEP_COLUMNS]
+  df[blank_columns] = df[blank_columns].astype(object).mask(failed, None)
+
+  return df
+
+#「動画名-normalize.csv」として保存する
 def save_normalize_csv(df: pd.DataFrame, video_name: str) -> Path:
 
   NORMALIZE_CSV_DIR.mkdir(parents = True, exist_ok = True)
   output_path = NORMALIZE_CSV_DIR / (Path(video_name).stem + "-normalize.csv")
+  df = blank_failed_frames(df)
   df.to_csv(output_path, index = False)
 
   return output_path

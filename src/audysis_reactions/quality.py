@@ -1,0 +1,285 @@
+import math
+import numpy as np
+import pandas as pd
+
+#最大データ点数(行を間引く)
+TIMELINE_MAX_POINTS = 600
+
+#AUの名前
+AU_LABELS = {
+  "AU01": "眉の内側を上げる", "AU02": "眉の外側を上げる", "AU04": "眉を寄せる",
+  "AU05": "上まぶたを上げる", "AU06": "頬を上げる", "AU07": "まぶたに力を入れる",
+  "AU09": "鼻にしわを寄せる", "AU10": "上唇を上げる", "AU12": "口角を上げる",
+  "AU14": "えくぼを作る", "AU15": "口角を下げる", "AU17": "あごを上げる",
+  "AU20": "唇を横に引く", "AU23": "唇に力を入れる", "AU25": "唇を離す",
+  "AU26": "あごを下げる", "AU45": "まばたき",
+}
+
+#OpenとMedでの頭の角度
+HEAD_ANGLE_PAIRS = [
+  ("pitch", "pose_Rx", "ピッチ"),#上下の動き
+  ("yaw", "pose_Ry", "ヨー"),#左右の向き
+  ("roll", "pose_Rz", "ロール"),#首の傾き
+]
+
+#同 頭の位置
+HEAD_POSITION_PAIRS = [
+  ("origin_x", "pose_Tx", "左右の位置"),
+  ("origin_y", "pose_Ty", "上下の位置"),
+  ("depth", "pose_Tz", "奥行き"),
+]
+
+#同 対応する特徴点
+LANDMARK_PAIRS = {
+  30: "nose", 8: "chin",
+  36: "eye_right_outer", 39: "eye_right_inner",
+  42: "eye_left_inner", 45: "eye_left_outer",
+  48: "mouth_right", 54: "mouth_left",
+  51: "lip_upper_outer", 57: "lip_lower_outer",
+  62: "lip_upper_inner", 66: "lip_lower_inner",
+}
+
+#比較できない要素
+NOT_COMPARABLE = [
+  {"item": "confidence"},
+  {"item": "AU の強度"},
+  {"item": "視線"},
+  {"item": "まばたき・目の開き・口の開き"},
+]
+
+#値と行をJSONで返す形式にする
+def clean(value):
+
+  if value is None:
+    return None
+  if isinstance(value, (bool, np.bool_)):
+    return bool(value)
+  if isinstance(value, (int, np.integer)):
+    return int(value)
+  if isinstance(value, (float, np.floating)):
+    value = float(value)
+    if math.isnan(value) or math.isinf(value):
+      return None
+    return round(value, 4)
+  return value
+
+def to_records(df: pd.DataFrame) -> list[dict]:
+
+  return [{key: clean(value) for key, value in row.items()} for row in df.to_dict("records")]
+
+#グラフ用に行を間引く
+def downsample(df: pd.DataFrame) -> pd.DataFrame:
+
+  step = max(1, math.ceil(len(df) / TIMELINE_MAX_POINTS))
+  return df.iloc[::step]
+
+#値の統計をとる
+def describe(values) -> dict:
+
+  values = pd.Series(values, dtype = float).dropna()
+  if values.empty:
+    return {"min": None, "max": None, "mean": None, "std": None, "p5": None, "p95": None}
+
+  return {
+    "min": clean(values.min()),
+    "max": clean(values.max()),
+    "mean": clean(values.mean()),
+    "std": clean(values.std()),
+    "p5": clean(values.quantile(0.05)),
+    "p95": clean(values.quantile(0.95)),
+  }
+
+#successがFalseの区間をまとめる
+def find_failed_intervals(frames: pd.Series, times: pd.Series, success: pd.Series) -> list[dict]:
+
+  df = pd.DataFrame({"frame": frames.to_numpy(), "time": times.to_numpy(), "success": success.to_numpy().astype(bool)})
+  frame_sec = df["time"].diff().median()
+  if pd.isna(frame_sec):
+    frame_sec = 0
+
+  failed = ~df["success"]
+  group_id = (failed != failed.shift()).cumsum()
+
+  intervals = []
+  for _, group in df[failed].groupby(group_id[failed]):
+    start = group.iloc[0]
+    end = group.iloc[-1]
+    intervals.append({
+      "start_frame": int(start["frame"]),
+      "end_frame": int(end["frame"]),
+      "start_sec": clean(start["time"]),
+      "end_sec": clean(end["time"]),
+      "frame_count": len(group),
+      "duration_sec": clean(end["time"] - start["time"] + frame_sec),
+    })
+
+  return intervals
+
+#Openのデータを加工する
+def add_derived_columns(df: pd.DataFrame) -> pd.DataFrame:
+
+  df = df.copy()
+
+  for col in ["pose_Rx", "pose_Ry", "pose_Rz", "gaze_angle_x", "gaze_angle_y"]:
+    df[col + "_deg"] = np.degrees(df[col])
+
+  #顔の幅
+  df["face_width"] = df["x_16"] - df["x_0"]
+  df["face_height"] = df["y_8"] - df["y_27"]
+
+  #口の開き
+  df["mouth_open"] = (df["y_66"] - df["y_62"]) / (df["x_54"] - df["x_48"])
+
+  #目の開き
+  df["eye_open_right"] = ((df["y_41"] - df["y_37"]) + (df["y_40"] - df["y_38"])) / (2 * (df["x_39"] - df["x_36"]))
+  df["eye_open_left"] = ((df["y_47"] - df["y_43"]) + (df["y_46"] - df["y_44"])) / (2 * (df["x_45"] - df["x_42"]))
+
+  return df
+
+#OpenFaceの結果をまとめる
+def summarize_openface(df: pd.DataFrame, video_name: str) -> dict:
+
+  df = add_derived_columns(df)
+  #OpenFaceのsuccessは0/1なのでboolにする
+  df["success"] = df["success"].astype(bool)
+  ok = df[df["success"]]
+
+  value_ranges = []
+  def add_range(group: str, label: str, unit: str, values):
+    value_ranges.append({"group": group, "label": label, "unit": unit, **describe(values)})
+
+  #頭の角度・位置
+  add_range("頭の角度・位置", "ピッチ pose_Rx", "度", ok["pose_Rx_deg"])
+  add_range("頭の角度・位置", "ヨー pose_Ry", "度", ok["pose_Ry_deg"])
+  add_range("頭の角度・位置", "ロール pose_Rz", "度", ok["pose_Rz_deg"])
+  add_range("頭の角度・位置", "左右の位置 pose_Tx", "mm", ok["pose_Tx"])
+  add_range("頭の角度・位置", "上下の位置 pose_Ty", "mm", ok["pose_Ty"])
+  add_range("頭の角度・位置", "奥行き pose_Tz", "mm", ok["pose_Tz"])
+
+  #視線
+  add_range("視線", "左右 gaze_angle_x", "度", ok["gaze_angle_x_deg"])
+  add_range("視線", "上下 gaze_angle_y", "度", ok["gaze_angle_y_deg"])
+
+  #AUの強度
+  for au, label in AU_LABELS.items():
+    add_range("AU の強度", au + " " + label, "0～5", ok[au + "_r"])
+
+  #特徴点の座標
+  x_cols = ["x_" + str(i) for i in range(68)]
+  y_cols = ["y_" + str(i) for i in range(68)]
+  add_range("特徴点の座標", "x 座標", "px", ok[x_cols].to_numpy().ravel())
+  add_range("特徴点の座標", "y 座標", "px", ok[y_cols].to_numpy().ravel())
+  add_range("特徴点の座標", "顔の幅", "px", ok["face_width"])
+  add_range("特徴点の座標", "顔の高さ", "px", ok["face_height"])
+
+  #重要な値
+  add_range("アバター用", "口の開き", "比", ok["mouth_open"])#口の上下幅
+  add_range("アバター用", "右目の開き", "比", ok["eye_open_right"])#目の上下幅
+  add_range("アバター用", "左目の開き", "比", ok["eye_open_left"])
+
+  #まばたきの回数
+  blink = df["AU45_c"].where(df["success"], 0)
+  blink_count = int(((blink == 1) & (blink.shift(fill_value = 0) == 0)).sum())
+  duration_sec = float(df["timestamp"].iloc[-1] - df["timestamp"].iloc[0]) if len(df) > 1 else 0.0
+  blinks_per_minute = blink_count / (duration_sec / 60) if duration_sec > 0 else None
+
+  failed_intervals = find_failed_intervals(df["frame"], df["timestamp"], df["success"])
+  timeline = downsample(df)[["frame", "timestamp", "confidence", "success"]]
+
+  return {
+    "video_name": video_name,
+    "frame_count": len(df),
+    "duration_sec": clean(duration_sec),
+    "success_count": int(df["success"].sum()),
+    "success_rate": clean(df["success"].mean()),
+    "failed_intervals": failed_intervals,
+    "confidence": describe(df["confidence"]),
+    "blink_count": blink_count,
+    "blinks_per_minute": clean(blinks_per_minute),
+    "value_ranges": value_ranges,
+    "timeline": to_records(timeline.rename(columns = {"timestamp": "time"})),
+  }
+
+#OpenとMediの結果を比較する(speaker)
+def compare_with_mediapipe(openface_df: pd.DataFrame, mediapipe_df: pd.DataFrame) -> dict:
+
+  of = add_derived_columns(openface_df)
+  merged = of.merge(mediapipe_df, on = "frame", suffixes = ("_of", "_mp"))
+  of_success = merged["success_of"].astype(bool)
+  mp_success = merged["success_mp"].astype(bool)
+  both = merged[of_success & mp_success]
+
+  #成功・失敗の統計
+  success = {
+    "frame_count": len(merged),
+    "openface_rate": clean(of_success.mean()),
+    "mediapipe_rate": clean(mp_success.mean()),
+    "both_success": int((of_success & mp_success).sum()),
+    "only_openface": int((of_success & ~mp_success).sum()),
+    "only_mediapipe": int((~of_success & mp_success).sum()),
+    "both_failed": int((~of_success & ~mp_success).sum()),
+  }
+  failed_intervals = {
+    "openface": find_failed_intervals(merged["frame"], merged["timestamp"], of_success),
+    "mediapipe": find_failed_intervals(merged["frame"], merged["timestamp"], mp_success),
+  }
+
+  #頭の角度
+  head_angles = []
+  signs = {}
+  for mp_col, of_col, label in HEAD_ANGLE_PAIRS:
+    of_deg = both[of_col + "_deg"].astype(float)
+    mp_deg = both[mp_col].astype(float)
+    correlation = of_deg.corr(mp_deg)
+    sign = -1 if correlation < 0 else 1
+    signs[mp_col] = sign
+    diff = of_deg * sign - mp_deg
+    head_angles.append({
+      "label": label,
+      "unit": "度",
+      "correlation": clean(abs(correlation)),
+      "sign_flipped": sign == -1,
+      "mean_abs_diff": clean(diff.abs().mean()),
+      "mean_diff": clean(diff.mean()),
+    })
+
+  #頭の位置
+  head_positions = []
+  for mp_col, of_col, label in HEAD_POSITION_PAIRS:
+    correlation = both[of_col].astype(float).corr(both[mp_col].astype(float))
+    head_positions.append({
+      "label": label,
+      "correlation": clean(abs(correlation)),
+      "sign_flipped": bool(correlation < 0),
+    })
+
+  #特徴点のズレ
+  short_side = np.minimum(both["video_width"], both["video_height"]).astype(float)
+  eye_distance = np.hypot(both["x_45"] - both["x_36"], both["y_45"] - both["y_36"]) / short_side
+  landmarks = []
+  for of_index, mp_name in LANDMARK_PAIRS.items():
+    diff_x = both["x_" + str(of_index)] / short_side - both[mp_name + "_x"].astype(float)
+    diff_y = both["y_" + str(of_index)] / short_side - both[mp_name + "_y"].astype(float)
+    error = np.hypot(diff_x, diff_y) / eye_distance * 100
+    landmarks.append({
+      "label": mp_name,
+      "openface_index": of_index,
+      "mean_error_percent": clean(error.mean()),
+      "p95_error_percent": clean(error.quantile(0.95)),
+    })
+
+  #グラフ用の時系列データ
+  series = pd.DataFrame({"frame": merged["frame"], "time": merged["timestamp"]})
+  for mp_col, of_col, _ in HEAD_ANGLE_PAIRS:
+    series["openface_" + mp_col] = (merged[of_col + "_deg"] * signs[mp_col]).where(of_success)
+    series["mediapipe_" + mp_col] = merged[mp_col].astype(float).where(mp_success)
+
+  return {
+    "success": success,
+    "failed_intervals": failed_intervals,
+    "head_angles": head_angles,
+    "head_positions": head_positions,
+    "landmarks": landmarks,
+    "head_angle_series": to_records(downsample(series)),
+    "not_comparable": NOT_COMPARABLE,
+  }

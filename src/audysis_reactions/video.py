@@ -62,8 +62,8 @@ def get_video_info(path: str) -> dict:
     "video_now_time": video_now_time
   }
 
-#動画を30fpsに変換・保存する。
-def convert_30fps(path: str, output_dir: Path = OUTPUT_30FPS_DIR) -> Path:
+#動画を30fpsに変換・保存する
+def convert_30fps(path: str | Path, output_dir: Path = OUTPUT_30FPS_DIR) -> Path:
 
   input_path = Path(path)
   output_path = output_dir / (input_path.stem + "30fps.mp4")
@@ -105,22 +105,22 @@ def detect_face(frame, landmarker, timestamp) -> tuple[list[dict] | None, list |
   height, width = frame.shape[:2]
   short_side = min(width, height)
 
-  for face in result.face_landmarks:
-    result_face_landmarks = []
-    for landmark in face:
-      pixel_x = landmark.x * width
-      pixel_y = landmark.y * height
-      pixel_z = landmark.z * width
+  #num_faces = 1なので最初の顔だけを使う
+  result_face_landmarks = []
+  for landmark in result.face_landmarks[0]:
+    pixel_x = landmark.x * width
+    pixel_y = landmark.y * height
+    pixel_z = landmark.z * width
 
-      point = {
-        "x": pixel_x / short_side,
-        "y": pixel_y / short_side,
-        "z": pixel_z / short_side,
-        "pixel_x": pixel_x,
-        "pixel_y": pixel_y,
-        "pixel_z": pixel_z
-       }
-      result_face_landmarks.append(point)
+    point = {
+      "x": pixel_x / short_side,
+      "y": pixel_y / short_side,
+      "z": pixel_z / short_side,
+      "pixel_x": pixel_x,
+      "pixel_y": pixel_y,
+      "pixel_z": pixel_z
+     }
+    result_face_landmarks.append(point)
 
   return result_face_landmarks, matrix
 
@@ -150,14 +150,14 @@ def calc_eye_distance(landmarks: list[dict]) -> float:
 #ヒストグラムで最頻値を求める
 def calc_mode(values: list[float]) -> float:
 
-  values = np.array(values)
-  bin_width = np.median(values) * 0.01
+  array = np.array(values)
+  bin_width = np.median(array) * 0.01
 
-  min_value = values.min()
-  bin_count = int((values.max() - min_value) / bin_width) + 1
+  min_value = array.min()
+  bin_count = int((array.max() - min_value) / bin_width) + 1
   bin_edges = min_value + bin_width * np.arange(bin_count + 1)
 
-  counts, _ = np.histogram(values, bins = bin_edges)
+  counts, _ = np.histogram(array, bins = bin_edges)
   top_bin = np.argmax(counts)
 
   return (bin_edges[top_bin] + bin_edges[top_bin + 1]) / 2
@@ -256,37 +256,33 @@ def extract_timeseries(path:str) -> pd.DataFrame:
         row["yaw"] = angles["yaw"]
         row["roll"] = angles["roll"]
 
-      #奥行きの正規化を行う
-      if matrix is None:
+      #顔が検出できなかったコマを空にする
+      if landmarks is None or matrix is None:
         row["depth"] = None
+        for name in POINTS.values():
+          row[name + "_x_norm"] = None
+          row[name + "_y_norm"] = None
+          row[name + "_z_norm"] = None
+        row["origin_x"] = None
+        row["origin_y"] = None
       else:
-        row["depth"] = abs(matrix[2][3]) * short_side / video_height
 
-      #位置の正規化
-      if landmarks is not None:
+        #各値の正規化を行う
+        depth = abs(matrix[2][3]) * short_side / video_height
+        row["depth"] = depth
+
         origin = calc_eye_origin(landmarks)
         eye_distance = calc_eye_distance(landmarks)
 
-        depth = row["depth"]
         face_height = landmarks[152]["pixel_y"] - landmarks[10]["pixel_y"]#あご-額で
         face_height_depth_values.append(face_height * depth)
         y_scale = calc_mode(face_height_depth_values) / depth
 
-      for index, name in POINTS.items():
-        if landmarks is None:
-          row[name + "_x_norm"] = None
-          row[name + "_y_norm"] = None
-          row[name + "_z_norm"] = None
-        else:
+        for index, name in POINTS.items():
           row[name + "_x_norm"] = (landmarks[index]["pixel_x"] - origin["x"]) / eye_distance
           row[name + "_y_norm"] = (landmarks[index]["pixel_y"] - origin["y"]) / y_scale
           row[name + "_z_norm"] = (landmarks[index]["pixel_z"] - origin["z"]) / eye_distance
 
-      #原点の正規化
-      if landmarks is None:
-        row["origin_x"] = None
-        row["origin_y"] = None
-      else:
         row["origin_x"] = origin["x"] / short_side
         row["origin_y"] = origin["y"] / short_side
 
@@ -297,7 +293,8 @@ def extract_timeseries(path:str) -> pd.DataFrame:
   df = pd.DataFrame(rows)
   return add_speeds(df)
 
-#successがFalseのコマの値を0にする
+
+#successがFalseのコマを空欄にする
 def blank_failed_frames(df: pd.DataFrame) -> pd.DataFrame:
 
   df = df.copy()
@@ -308,7 +305,8 @@ def blank_failed_frames(df: pd.DataFrame) -> pd.DataFrame:
 
   return df
 
-#「動画名-normalize.csv」として保存する
+
+#「動画名-normalize.csv」で保存する
 def save_normalize_csv(df: pd.DataFrame, video_name: str) -> Path:
 
   NORMALIZE_CSV_DIR.mkdir(parents = True, exist_ok = True)

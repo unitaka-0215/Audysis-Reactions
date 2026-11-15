@@ -7,7 +7,8 @@ import pandas as pd
 #OpenFaceのインストール先
 OPENFACE_DIR = os.environ.get("OPENFACE_DIR")
 #OpenFaceの実行ファイル
-OPENFACE_BIN = str(Path(OPENFACE_DIR) / "FeatureExtraction") if OPENFACE_DIR else "FeatureExtraction"
+OPENFACE_EXE = "FeatureExtraction.exe" if os.name == "nt" else "FeatureExtraction"
+OPENFACE_BIN = str(Path(OPENFACE_DIR) / OPENFACE_EXE) if OPENFACE_DIR else OPENFACE_EXE
 #OpenFace-csvの保存先
 OPENFACE_CSV_DIR = Path("data/openface")
 

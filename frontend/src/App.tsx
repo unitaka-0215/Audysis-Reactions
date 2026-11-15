@@ -99,7 +99,7 @@ function App() {
   return (
     <>
       <section id="upload">
-        <h2>個別に前処理(動画を1本ずつ選択)</h2>
+        <h2>個別に前処理</h2>
         <div className="video-inputs">
           <VideoInput
             label="話し手の動画"

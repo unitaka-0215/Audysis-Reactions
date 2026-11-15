@@ -67,6 +67,15 @@ def get_output_paths(role: str, video_path: Path) -> dict[str, Path]:
         "result": dirs["results"] / (video_path.stem + ".json"),
     }
 
+#動画の幅と高さを取得する
+def get_video_size(mediapipe_df) -> dict:
+    sizes = mediapipe_df[["video_width", "video_height"]].dropna()
+    
+    if sizes.empty:
+        return {"video_width": None, "video_height": None}
+
+    return {"video_width": int(sizes.iloc[0]["video_width"]), "video_height": int(sizes.iloc[0]["video_height"])}
+
 #足りない出力を行う
 def process_folder_video(role: str, video_path: Path, entry: dict) -> str:
     dirs = ROLE_DIRS[role]
@@ -100,6 +109,7 @@ def process_folder_video(role: str, video_path: Path, entry: dict) -> str:
     result = {
         "role": role,
         "video_name": video_path.name,
+        **get_video_size(mediapipe_df),
         "summary": summarize_openface(openface_df, video_path.name),
         "comparison": compare_with_mediapipe(openface_df, mediapipe_df),
     }
@@ -175,12 +185,6 @@ def read_results(job_id: str):
 
     if job_id in JOBS:
         return {"job_id": job_id, **JOBS[job_id]}
-
-    #保存されている結果を返す
-    result_path = RESULTS_DIR / (job_id + ".json")
-    if result_path.exists():
-        with open(result_path, encoding = "utf-8") as file:
-            return {"job_id": job_id, "status": "done", "step": "完了", "result": json.load(file)}
 
     raise HTTPException(status_code = 404, detail = "結果が見つかりません")
 

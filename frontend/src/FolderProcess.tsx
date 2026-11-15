@@ -38,7 +38,7 @@ function FolderProcess() {
 
   return (
     <section id="folders">
-      <h2>一気に前処理(フォルダ内の動画すべて)</h2>
+      <h2>一気に前処理</h2>
       <div className="folder-inputs">
         <label>
           話し手のフォルダ

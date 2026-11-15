@@ -42,6 +42,8 @@ type LandmarkError = {
 export type VideoResultData = {
   role: string
   video_name: string
+  video_width?: number | null
+  video_height?: number | null
   summary: {
     frame_count: number
     duration_sec: number | null
@@ -182,6 +184,15 @@ function VideoResult({ result }: VideoResultProps) {
       <h3>{result.video_name} の結果</h3>
 
       <div className="stat-tiles">
+        <StatTile
+          label="動画の幅 x 高さ"
+          value={
+            result.video_width && result.video_height
+              ? result.video_width + ' x ' + result.video_height
+              : '—'
+          }
+          note="px"
+        />
         <StatTile
           label="OpenFace 成功率"
           value={formatPercent(summary.success_rate)}

@@ -1,6 +1,9 @@
 import { useState, useRef, useMemo, useEffect } from 'react'
 import type { ChangeEvent } from 'react'
 import './App.css'
+import FolderProcess from './FolderProcess'
+import JobProgress from './JobProgress'
+import type { Job } from './JobProgress'
 
 type UploadStatus = 'idle' | 'uploading' | 'done' | 'error'
 
@@ -62,13 +65,17 @@ function App() {
   const [speakerMove, setSpeakerMove] = useState<File | null>(null)
   const [listenerMove, setListenerMove] = useState<File | null>(null)
   const [status, setStatus] = useState<UploadStatus>('idle')
+  const [job, setJob] = useState<Job | null>(null)
+
+  const running = job?.status === 'processing'
 
   async function uploadVideos() {
-    if (!speakerMove || !listenerMove) return
+    if (!speakerMove && !listenerMove) return
 
+    //選択された動画を送る
     const formData = new FormData()
-    formData.append('speaker', speakerMove)
-    formData.append('listener', listenerMove)
+    if (speakerMove) formData.append('speaker', speakerMove)
+    if (listenerMove) formData.append('listener', listenerMove)
 
     setStatus('uploading')
     try {
@@ -77,16 +84,22 @@ function App() {
         body: formData,
       })
       if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      const body = await response.json()
+      setJob({ job_id: body.job_id, status: 'processing', videos: body.videos })
       setStatus('done')
     } catch {
       setStatus('error')
     }
   }
 
+  let buttonLabel = '個別に前処理'
+  if (status === 'uploading') buttonLabel = 'アップロード中…'
+  else if (running) buttonLabel = '処理中…'
+
   return (
     <>
       <section id="upload">
-        <h2>動画アップロード</h2>
+        <h2>個別に前処理(動画を1本ずつ選択)</h2>
         <div className="video-inputs">
           <VideoInput
             label="話し手の動画"
@@ -102,16 +115,17 @@ function App() {
         <button
           type="button"
           className="upload-button"
-          disabled={!speakerMove || !listenerMove || status === 'uploading'}
+          disabled={(!speakerMove && !listenerMove) || status === 'uploading' || running}
           onClick={uploadVideos}
         >
-          {status === 'uploading' ? 'アップロード中…' : 'アップロード'}
+          {buttonLabel}
         </button>
-        {status === 'done' && <p className="status">アップロードしました</p>}
         {status === 'error' && (
           <p className="status error">アップロードに失敗しました</p>
         )}
+        {job && <JobProgress key={job.job_id} job={job} setJob={setJob} />}
       </section>
+      <FolderProcess />
     </>
   )
 }

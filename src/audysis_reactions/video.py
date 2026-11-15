@@ -74,6 +74,7 @@ def convert_30fps(path: str | Path, output_dir: Path = OUTPUT_30FPS_DIR) -> Path
     "-i", str(input_path),
     "-vf", "fps=30",
     "-c:v", "libx264",
+    "-crf", "18",
     "-c:a", "copy",
     str(output_path)
   ]
@@ -307,14 +308,19 @@ def blank_failed_frames(df: pd.DataFrame) -> pd.DataFrame:
 
 
 #「動画名-normalize.csv」で保存する
-def save_normalize_csv(df: pd.DataFrame, video_name: str) -> Path:
+def save_normalize_csv(df: pd.DataFrame, video_name: str, output_dir: Path = NORMALIZE_CSV_DIR) -> Path:
 
-  NORMALIZE_CSV_DIR.mkdir(parents = True, exist_ok = True)
-  output_path = NORMALIZE_CSV_DIR / (Path(video_name).stem + "-normalize.csv")
+  output_dir.mkdir(parents = True, exist_ok = True)
+  output_path = output_dir / (Path(video_name).stem + "-normalize.csv")
   df = blank_failed_frames(df)
   df.to_csv(output_path, index = False)
 
   return output_path
+
+
+#保存済みのCSVを読み込む
+def load_normalize_csv(path: str | Path) -> pd.DataFrame:
+  return pd.read_csv(path)
 
 
 

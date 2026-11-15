@@ -4,8 +4,10 @@ import sys
 from pathlib import Path
 import pandas as pd
 
+#OpenFaceのインストール先
+OPENFACE_DIR = os.environ.get("OPENFACE_DIR")
 #OpenFaceの実行ファイル
-OPENFACE_BIN = os.environ.get("OPENFACE_BIN", "FeatureExtraction")
+OPENFACE_BIN = str(Path(OPENFACE_DIR) / "FeatureExtraction") if OPENFACE_DIR else "FeatureExtraction"
 #OpenFace-csvの保存先
 OPENFACE_CSV_DIR = Path("data/openface")
 
@@ -21,7 +23,7 @@ def run_openface(video_path: str | Path, output_dir: Path = OPENFACE_CSV_DIR) ->
     OPENFACE_BIN,
     "-f", str(video_path),
     "-out_dir", str(output_dir),
-    "-2Dfp", "-pose", "-aus", "-gaze",
+    "-2Dfp", "-3Dfp", "-pdmparams", "-pose", "-aus", "-gaze",
   ]
   subprocess.run(command, check = True)
 

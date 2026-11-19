@@ -73,6 +73,20 @@ def downsample(df: pd.DataFrame) -> pd.DataFrame:
   step = max(1, math.ceil(len(df) / TIMELINE_MAX_POINTS))
   return df.iloc[::step]
 
+
+#統計をグループ化する
+def downsample_grouped(df: pd.DataFrame, how: str) -> pd.DataFrame:
+
+  step = max(1, math.ceil(len(df) / TIMELINE_MAX_POINTS))
+  if step == 1:
+    return df
+
+  grouped = df.groupby(np.arange(len(df)) // step)
+  result = grouped.max() if how == "max" else grouped.mean()
+  result[["frame", "time"]] = grouped[["frame", "time"]].first()
+
+  return result
+
 #値の統計をとる
 def describe(values) -> dict:
 
@@ -164,6 +178,23 @@ def summarize_openface(df: pd.DataFrame, video_name: str) -> dict:
   for au, label in AU_LABELS.items():
     add_range("AU の強度", au + " " + label, "0～5", ok[au + "_r"])
 
+  #AUの値変化
+  au_changes = []
+  for au, label in AU_LABELS.items():
+    stats = describe(ok[au + "_r"])
+    range_percent = None if stats["p5"] is None else (stats["p95"] - stats["p5"]) / 5 * 100
+    au_changes.append({
+      "code": au,
+      "label": au + " " + label,
+      "active_percent": clean(ok[au + "_c"].mean() * 100) if len(ok) > 0 else None,
+      "range_percent": clean(range_percent),
+    })
+
+  #AUの時系列
+  au_series = pd.DataFrame({"frame": df["frame"], "time": df["timestamp"]})
+  for au in AU_LABELS:
+    au_series[au] = df[au + "_r"].astype(float).where(df["success"])
+
   #特徴点の座標
   x_cols = ["x_" + str(i) for i in range(68)]
   y_cols = ["y_" + str(i) for i in range(68)]
@@ -197,6 +228,8 @@ def summarize_openface(df: pd.DataFrame, video_name: str) -> dict:
     "blink_count": blink_count,
     "blinks_per_minute": clean(blinks_per_minute),
     "value_ranges": value_ranges,
+    "au_changes": au_changes,
+    "au_series": to_records(downsample_grouped(au_series, "max")),
     "timeline": to_records(timeline.rename(columns = {"timestamp": "time"})),
   }
 
@@ -254,19 +287,28 @@ def compare_with_mediapipe(openface_df: pd.DataFrame, mediapipe_df: pd.DataFrame
     })
 
   #特徴点のズレ
-  short_side = np.minimum(both["video_width"], both["video_height"]).astype(float)
-  eye_distance = np.hypot(both["x_45"] - both["x_36"], both["y_45"] - both["y_36"]) / short_side
+  both_success = of_success & mp_success
+  short_side = np.minimum(merged["video_width"].astype(float), merged["video_height"].astype(float))
+  eye_distance = np.hypot(merged["x_45"] - merged["x_36"], merged["y_45"] - merged["y_36"]) / short_side
   landmarks = []
+  landmark_series = pd.DataFrame({"frame": merged["frame"], "time": merged["timestamp"]})
   for of_index, mp_name in LANDMARK_PAIRS.items():
-    diff_x = both["x_" + str(of_index)] / short_side - both[mp_name + "_x"].astype(float)
-    diff_y = both["y_" + str(of_index)] / short_side - both[mp_name + "_y"].astype(float)
-    error = np.hypot(diff_x, diff_y) / eye_distance * 100
+    diff_x = merged["x_" + str(of_index)] / short_side - merged[mp_name + "_x"].astype(float)
+    diff_y = merged["y_" + str(of_index)] / short_side - merged[mp_name + "_y"].astype(float)
+    diff_x = (diff_x / eye_distance * 100).where(both_success)
+    diff_y = (diff_y / eye_distance * 100).where(both_success)
+    error = np.hypot(diff_x, diff_y)
     landmarks.append({
       "label": mp_name,
       "openface_index": of_index,
       "mean_error_percent": clean(error.mean()),
       "p95_error_percent": clean(error.quantile(0.95)),
+      "mean_dx_percent": clean(diff_x.mean()),
+      "mean_dy_percent": clean(diff_y.mean()),
     })
+    landmark_series[mp_name] = error
+    landmark_series[mp_name + "_dx"] = diff_x
+    landmark_series[mp_name + "_dy"] = diff_y
 
   #グラフ用の時系列データ
   series = pd.DataFrame({"frame": merged["frame"], "time": merged["timestamp"]})
@@ -280,6 +322,7 @@ def compare_with_mediapipe(openface_df: pd.DataFrame, mediapipe_df: pd.DataFrame
     "head_angles": head_angles,
     "head_positions": head_positions,
     "landmarks": landmarks,
+    "landmark_error_series": to_records(downsample_grouped(landmark_series, "mean")),
     "head_angle_series": to_records(downsample(series)),
     "not_comparable": NOT_COMPARABLE,
   }

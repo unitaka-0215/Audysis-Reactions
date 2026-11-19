@@ -350,8 +350,131 @@
     color: var(--text-h);
   }
 
-  .empty {
+  .empty,
+  .note {
     font-size: 14px;
     text-align: left;
+  }
+
+  .series-chart {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .measure-options {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 14px;
+    font-size: 13px;
+    text-align: left;
+
+    label {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      cursor: pointer;
+    }
+  }
+
+  .series-picker {
+    padding: 8px 12px 10px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    font-size: 13px;
+    text-align: left;
+  }
+
+  .series-picker-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 6px;
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--border);
+    color: var(--text-h);
+  }
+
+  .series-clear {
+    padding: 2px 10px;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    font: inherit;
+    font-size: 12px;
+    color: var(--text);
+    background: transparent;
+    cursor: pointer;
+
+    &:disabled {
+      opacity: 0.45;
+      cursor: default;
+    }
+  }
+
+  .series-options {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+    gap: 2px 12px;
+  }
+
+  .series-option {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    padding: 2px 4px;
+    border-radius: 4px;
+    line-height: 1.4;
+    cursor: pointer;
+
+    &:hover {
+      background: var(--accent-bg);
+    }
+
+    &.disabled {
+      opacity: 0.45;
+      cursor: default;
+
+      &:hover {
+        background: transparent;
+      }
+    }
+
+    input {
+      flex: none;
+      margin: 0;
+    }
+
+    .swatch {
+      flex: none;
+    }
+  }
+
+  .series-option-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .swatch {
+    display: inline-block;
+    width: 10px;
+    height: 10px;
+    border-radius: 2px;
+  }
+
+  .series-tooltip {
+    padding: 6px 10px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    font-size: 13px;
+    line-height: 1.5;
+    text-align: left;
+    color: var(--text-h);
+    background: var(--bg);
+
+    .swatch {
+      margin-right: 6px;
+    }
   }
 }

@@ -10,13 +10,20 @@ from mediapipe.tasks.python import vision, BaseOptions
 MODEL_PATH = "models/mediaPipeModels/face_landmarker.task"
 OUTPUT_30FPS_DIR = Path("data/30fpsRaw")
 #CSVの保存先
-NORMALIZE_CSV_DIR = Path.home() / "Downloads" / "normalizeCSVs"
-#比較する前フレーム
+NORMALIZE_CSV_DIR = Path.home() / "Audysis-Output" / "Mediapipe-Output"
+
+
 SPEED_FRAMES = 2
-#変換行列の名前
 HEAD_AXES = ["side", "up", "front", "pos"]
+
 #successがFalseのコマでも値を残す列
 KEEP_COLUMNS = ["frame", "timestamp_ms", "success"]
+
+#顔の検出などに用いる閾値
+MIN_FACE_DETECTION_CONFIDENCE = 0.75
+MIN_FACE_PRESENCE_CONFIDENCE = 0.75
+MIN_TRACKING_CONFIDENCE = 0.75
+
 POINTS = {
     #頭(全体)の特徴点
     1: "nose", 10: "forehead", 152: "chin", 168: "nose_bridge",
@@ -87,6 +94,9 @@ def create_landmarker():
     base_options = BaseOptions(model_asset_path=MODEL_PATH),
     running_mode = vision.RunningMode.VIDEO,
     num_faces = 1,
+    min_face_detection_confidence = MIN_FACE_DETECTION_CONFIDENCE,
+    min_face_presence_confidence = MIN_FACE_PRESENCE_CONFIDENCE,
+    min_tracking_confidence = MIN_TRACKING_CONFIDENCE,
     output_facial_transformation_matrixes = True
    )
   return vision.FaceLandmarker.create_from_options(options)
@@ -217,7 +227,7 @@ def extract_timeseries(path:str) -> pd.DataFrame:
       ret, frame = cap.read()
       if not ret:
         break
-        
+
       timestamp = int((frame_index - 1) * 1000 / fps)
       short_side = min(frame.shape[:2])
       landmarks, matrix = detect_face(frame, landmarker, timestamp)
@@ -300,9 +310,13 @@ def blank_failed_frames(df: pd.DataFrame) -> pd.DataFrame:
 
   df = df.copy()
   failed = df["success"] == False
-  
-  blank_columns = [col for col in df.columns if col not in KEEP_COLUMNS]
+
+  blank_columns = [col for col in df.columns if col not in KEEP_COLUMNS + ["blank_reason"]]
   df[blank_columns] = df[blank_columns].astype(object).mask(failed, None)
+
+  #空欄にした理由
+  if "blank_reason" not in df.columns:
+    df.insert(df.columns.get_loc("success") + 1, "blank_reason", np.where(failed, "success_0", ""))
 
   return df
 

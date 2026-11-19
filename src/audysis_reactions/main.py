@@ -7,8 +7,8 @@ from fastapi import FastAPI, UploadFile, BackgroundTasks, HTTPException
 from pydantic import BaseModel
 from pathlib import Path
 from audysis_reactions.video import convert_30fps, extract_timeseries, save_normalize_csv, load_normalize_csv, NORMALIZE_CSV_DIR
-from audysis_reactions.openface import run_openface, load_openface_csv, save_success_filtered_csv, OPENFACE_CSV_DIR
-from audysis_reactions.openface import blank_failed_frames as blank_openface_failed_frames
+from audysis_reactions.openface import run_openface, load_openface_csv, save_success_filtered_csv, OPENFACE_CSV_DIR, FILTERED_CSV_DIR
+from audysis_reactions.openface import blank_unreliable_frames
 from audysis_reactions.quality import summarize_openface, compare_with_mediapipe
 
 app = FastAPI()
@@ -20,10 +20,12 @@ SPEAKER_30FPS_DIR = Path("data/30fpsRaw/speaker")
 LISTENER_30FPS_DIR = Path("data/30fpsRaw/listener")
 
 #OpenFace-csvの保存先
+LISTENER_OUTPUT_NAME = "listener"
 SPEAKER_OPENFACE_DIR = OPENFACE_CSV_DIR / "speaker"
-LISTENER_OPENFACE_DIR = OPENFACE_CSV_DIR / "listener"
+LISTENER_OPENFACE_DIR = OPENFACE_CSV_DIR / LISTENER_OUTPUT_NAME
 
 RESULTS_DIR = Path("data/results")
+RESULT_VERSION = 2
 
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v"}
 
@@ -33,6 +35,7 @@ ROLE_DIRS = {
         "label": "話し手",
         "fps": SPEAKER_30FPS_DIR,
         "openface": SPEAKER_OPENFACE_DIR,
+        "filtered": FILTERED_CSV_DIR / "speaker",
         "normalize": NORMALIZE_CSV_DIR / "speaker",
         "results": RESULTS_DIR / "speaker",
     },
@@ -40,7 +43,8 @@ ROLE_DIRS = {
         "label": "聞き手",
         "fps": LISTENER_30FPS_DIR,
         "openface": LISTENER_OPENFACE_DIR,
-        "normalize": NORMALIZE_CSV_DIR / "listener",
+        "filtered": FILTERED_CSV_DIR / LISTENER_OUTPUT_NAME,
+        "normalize": NORMALIZE_CSV_DIR / LISTENER_OUTPUT_NAME,
         "results": RESULTS_DIR / "listener",
     },
 }
@@ -62,7 +66,7 @@ def get_output_paths(role: str, video_path: Path) -> dict[str, Path]:
     return {
         "fps": dirs["fps"] / (fps_stem + ".mp4"),
         "openface": dirs["openface"] / (fps_stem + ".csv"),
-        "filtered": dirs["openface"] / (fps_stem + "-success_filtered.csv"),
+        "filtered": dirs["filtered"] / (fps_stem + "-success_filtered.csv"),
         "normalize": dirs["normalize"] / (video_path.stem + "-normalize.csv"),
         "result": dirs["results"] / (video_path.stem + ".json"),
     }
@@ -76,11 +80,24 @@ def get_video_size(mediapipe_df) -> dict:
 
     return {"video_width": int(sizes.iloc[0]["video_width"]), "video_height": int(sizes.iloc[0]["video_height"])}
 
+#保存済みの結果の形式を調べる
+def is_current_result(result_path: Path) -> bool:
+    if not result_path.exists():
+        return False
+
+    try:
+        with open(result_path, encoding = "utf-8") as file:
+            return json.load(file).get("version") == RESULT_VERSION
+    except (OSError, ValueError):
+        return False
+
 #足りない出力を行う
 def process_folder_video(role: str, video_path: Path, entry: dict) -> str:
     dirs = ROLE_DIRS[role]
     paths = get_output_paths(role, video_path)
-    missing = [key for key in ["openface", "filtered", "normalize", "result"] if not paths[key].exists()]
+    missing = [key for key in ["openface", "filtered", "normalize"] if not paths[key].exists()]
+    if not is_current_result(paths["result"]):
+        missing.append("result")
     if not missing:
         return "skipped"
 
@@ -95,9 +112,6 @@ def process_folder_video(role: str, video_path: Path, entry: dict) -> str:
             raise RuntimeError("OpenFaceのCSVが出力されませんでした")
     openface_df = load_openface_csv(paths["openface"])
 
-    if "filtered" in missing:
-        save_success_filtered_csv(blank_openface_failed_frames(openface_df), paths["openface"])
-
     if "normalize" in missing:
         entry["step"] = "MediaPipeで解析中"
         mediapipe_df = extract_timeseries(str(paths["fps"]))
@@ -105,8 +119,12 @@ def process_folder_video(role: str, video_path: Path, entry: dict) -> str:
     else:
         mediapipe_df = load_normalize_csv(paths["normalize"])
 
+    if "filtered" in missing:
+        save_success_filtered_csv(blank_unreliable_frames(openface_df, mediapipe_df), paths["openface"], dirs["filtered"])
+
     entry["step"] = "結果を集計中"
     result = {
+        "version": RESULT_VERSION,
         "role": role,
         "video_name": video_path.name,
         **get_video_size(mediapipe_df),

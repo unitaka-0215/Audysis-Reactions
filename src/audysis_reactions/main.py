@@ -1,6 +1,7 @@
 
 import json
 import shutil
+import pandas as pd
 import traceback
 import uuid
 from fastapi import FastAPI, UploadFile, BackgroundTasks, HTTPException
@@ -9,7 +10,7 @@ from pathlib import Path
 from audysis_reactions.video import convert_30fps, extract_timeseries, save_normalize_csv, load_normalize_csv, NORMALIZE_CSV_DIR
 from audysis_reactions.openface import run_openface, load_openface_csv, save_success_filtered_csv, OPENFACE_CSV_DIR, FILTERED_CSV_DIR
 from audysis_reactions.openface import blank_unreliable_frames
-from audysis_reactions.quality import summarize_openface, compare_with_mediapipe
+from audysis_reactions.quality import summarize_openface, compare_with_mediapipe, calc_landmark_offsets
 
 app = FastAPI()
 
@@ -25,7 +26,7 @@ SPEAKER_OPENFACE_DIR = OPENFACE_CSV_DIR / "speaker"
 LISTENER_OPENFACE_DIR = OPENFACE_CSV_DIR / LISTENER_OUTPUT_NAME
 
 RESULTS_DIR = Path("data/results")
-RESULT_VERSION = 2
+RESULT_VERSION = 6
 
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v"}
 
@@ -91,11 +92,19 @@ def is_current_result(result_path: Path) -> bool:
     except (OSError, ValueError):
         return False
 
+#空欄理由を調べる
+def has_blank_reason(csv_path: Path) -> bool:
+    if not csv_path.exists():
+        return False
+    return "blank_reason" in pd.read_csv(csv_path, nrows = 0).columns
+
 #足りない出力を行う
 def process_folder_video(role: str, video_path: Path, entry: dict) -> str:
     dirs = ROLE_DIRS[role]
     paths = get_output_paths(role, video_path)
-    missing = [key for key in ["openface", "filtered", "normalize"] if not paths[key].exists()]
+    missing = [key for key in ["openface", "normalize"] if not paths[key].exists()]
+    if not has_blank_reason(paths["filtered"]):
+        missing.append("filtered")
     if not is_current_result(paths["result"]):
         missing.append("result")
     if not missing:
@@ -119,17 +128,26 @@ def process_folder_video(role: str, video_path: Path, entry: dict) -> str:
     else:
         mediapipe_df = load_normalize_csv(paths["normalize"])
 
-    if "filtered" in missing:
-        save_success_filtered_csv(blank_unreliable_frames(openface_df, mediapipe_df), paths["openface"], dirs["filtered"])
+    #比較
+    entry["step"] = "OpenFaceとMediaPipeを比較中"
+    offsets, bias = calc_landmark_offsets(openface_df, mediapipe_df)
+    comparison = compare_with_mediapipe(openface_df, mediapipe_df, offsets, bias)
 
+    #後処理CSVの保存
+    filtered_df = blank_unreliable_frames(openface_df, offsets)
+    if "filtered" in missing:
+        entry["step"] = "後処理済みのCSVを保存中"
+        save_success_filtered_csv(filtered_df, paths["openface"], dirs["filtered"])
+
+    #集計
     entry["step"] = "結果を集計中"
     result = {
         "version": RESULT_VERSION,
         "role": role,
         "video_name": video_path.name,
         **get_video_size(mediapipe_df),
-        "summary": summarize_openface(openface_df, video_path.name),
-        "comparison": compare_with_mediapipe(openface_df, mediapipe_df),
+        "summary": summarize_openface(openface_df, filtered_df, video_path.name),
+        "comparison": comparison,
     }
     paths["result"].parent.mkdir(parents = True, exist_ok = True)
     with open(paths["result"], "w", encoding = "utf-8") as file:

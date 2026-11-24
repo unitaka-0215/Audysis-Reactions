@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 import numpy as np
 import pandas as pd
-from audysis_reactions.quality import LANDMARK_PAIRS
+from audysis_reactions.quality import LANDMARK_PAIRS, CONFIDENCE_THRESHOLD
 
 #OpenFaceのインストール先
 OPENFACE_DIR = os.environ.get("OPENFACE_DIR")
@@ -19,9 +19,6 @@ FILTERED_CSV_DIR = Path.home() / "Audysis-Output" / "noSuccess-Output"
 
 #successが0のコマで残す値
 OPENFACE_KEEP_COLUMNS = ["frame", "face_id", "timestamp", "success", "confidence", "blank_reason"]
-
-#コマを空欄にするconfidence値
-CONFIDENCE_THRESHOLD = 0.8
 
 NEAR_FAILURE_MAX_FRAMES = 10
 
@@ -114,27 +111,17 @@ def find_near_failure(success: np.ndarray, confidence: np.ndarray) -> np.ndarray
 
 
 #ズレが大きい部位を探す
-def find_occluded_parts(df: pd.DataFrame, mediapipe_df: pd.DataFrame) -> dict[str, np.ndarray]:
-  mp_df = df[["frame"]].merge(mediapipe_df, on = "frame", how = "left")
-  short_side = np.minimum(mp_df["video_width"].astype(float), mp_df["video_height"].astype(float)).to_numpy()
-  eye_distance = np.hypot(df["x_45"] - df["x_36"], df["y_45"] - df["y_36"]).to_numpy() / short_side
-
+def find_occluded_parts(offsets: pd.DataFrame) -> dict[str, np.ndarray]:
   occluded = {}
   for name, part in PARTS.items():
-    errors = []
-    for index in part["compare"]:
-      mp_name = LANDMARK_PAIRS[index]
-      diff_x = df["x_" + str(index)].to_numpy(dtype = float) / short_side - mp_df[mp_name + "_x"].astype(float).to_numpy()
-      diff_y = df["y_" + str(index)].to_numpy(dtype = float) / short_side - mp_df[mp_name + "_y"].astype(float).to_numpy()
-      errors.append(np.hypot(diff_x, diff_y) / eye_distance * 100)
-
+    errors = [offsets[LANDMARK_PAIRS[index]].to_numpy(dtype = float) for index in part["compare"]]
     occluded[name] = np.mean(errors, axis = 0) > OCCLUSION_ERROR_PERCENT
 
   return occluded
 
 
 #対象行を空欄にし、理由列を追加
-def blank_unreliable_frames(df: pd.DataFrame, mediapipe_df: pd.DataFrame | None = None) -> pd.DataFrame:
+def blank_unreliable_frames(df: pd.DataFrame, offsets: pd.DataFrame | None = None) -> pd.DataFrame:
   df = df.copy().reset_index(drop = True)
   success = (df["success"] == 1).to_numpy()
   confidence = df["confidence"].to_numpy(dtype = float)
@@ -143,7 +130,7 @@ def blank_unreliable_frames(df: pd.DataFrame, mediapipe_df: pd.DataFrame | None 
   low = success & (confidence <= CONFIDENCE_THRESHOLD)
   near = find_near_failure(success, confidence)
 
-  occluded = find_occluded_parts(df, mediapipe_df) if mediapipe_df is not None else {}
+  occluded = find_occluded_parts(offsets) if offsets is not None else {}
 
   reasons = [[] for _ in range(len(df))]
   for rows, reason in [(failed, REASON_FAILED), (low, REASON_LOW_CONFIDENCE), (near, REASON_NEAR_FAILURE)]:

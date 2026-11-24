@@ -2,8 +2,23 @@ import math
 import numpy as np
 import pandas as pd
 
-#最大データ点数(行を間引く)
+#最大データ点数
 TIMELINE_MAX_POINTS = 600
+
+#参照する過去コマ
+EYE_DISTANCE_WINDOW = 15
+
+#集計のconfidence値
+CONFIDENCE_THRESHOLD = 0.8
+
+#正面角度
+FRONTAL_MAX_DEG = 10
+
+#向き区分の境目
+DIRECTION_BOUNDARY_DEG = 15
+
+#区分値の最小コマ数
+DIRECTION_MIN_FRAMES = 30
 
 #AUの名前
 AU_LABELS = {
@@ -150,13 +165,8 @@ def add_derived_columns(df: pd.DataFrame) -> pd.DataFrame:
 
   return df
 
-#OpenFaceの結果をまとめる
-def summarize_openface(df: pd.DataFrame, video_name: str) -> dict:
-
-  df = add_derived_columns(df)
-  #OpenFaceのsuccessは0/1なのでboolにする
-  df["success"] = df["success"].astype(bool)
-  ok = df[df["success"]]
+#各値の範囲をまとめる
+def collect_value_ranges(ok: pd.DataFrame) -> list[dict]:
 
   value_ranges = []
   def add_range(group: str, label: str, unit: str, values):
@@ -178,6 +188,56 @@ def summarize_openface(df: pd.DataFrame, video_name: str) -> dict:
   for au, label in AU_LABELS.items():
     add_range("AU の強度", au + " " + label, "0～5", ok[au + "_r"])
 
+  #特徴点の座標
+  x_cols = ["x_" + str(i) for i in range(68)]
+  y_cols = ["y_" + str(i) for i in range(68)]
+  add_range("特徴点の座標", "x 座標", "px", ok[x_cols].astype(float).to_numpy().ravel())
+  add_range("特徴点の座標", "y 座標", "px", ok[y_cols].astype(float).to_numpy().ravel())
+  add_range("特徴点の座標", "顔の幅", "px", ok["face_width"])
+  add_range("特徴点の座標", "顔の高さ", "px", ok["face_height"])
+
+  #重要な値
+  add_range("アバター用", "口の開き", "比", ok["mouth_open"])#口の上下幅
+  add_range("アバター用", "右目の開き", "比", ok["eye_open_right"])#目の上下幅
+  add_range("アバター用", "左目の開き", "比", ok["eye_open_left"])
+
+  return value_ranges
+
+#各空欄のコマ数と割合
+def summarize_blank_reasons(reasons: pd.Series) -> dict:
+
+  total = len(reasons)
+  reasons = reasons.fillna("")
+  items = reasons.str.split("|").explode()
+  counts = items[items != ""].value_counts()
+  blank_count = int((reasons != "").sum())
+
+  return {
+    "blank_count": blank_count,
+    "blank_rate": clean(blank_count / total) if total > 0 else None,
+    "reasons": [
+      {"reason": reason, "frame_count": int(count), "rate": clean(count / total)}
+      for reason, count in counts.items()
+    ],
+  }
+
+#OpenFaceの結果をまとめる
+def summarize_openface(df: pd.DataFrame, filtered_df: pd.DataFrame, video_name: str) -> dict:
+
+  df = add_derived_columns(df)
+  #OpenFaceのsuccessは0/1なのでboolにする
+  df["success"] = df["success"].astype(bool)
+  ok = df[df["success"]]
+
+  #値の範囲
+  value_ranges = collect_value_ranges(ok)
+
+  #空欄後の値の範囲
+  filtered_value_ranges = collect_value_ranges(add_derived_columns(filtered_df))
+
+  #空欄理由ごとのコマ割合
+  blank_reasons = summarize_blank_reasons(filtered_df["blank_reason"])
+
   #AUの値変化
   au_changes = []
   for au, label in AU_LABELS.items():
@@ -193,20 +253,8 @@ def summarize_openface(df: pd.DataFrame, video_name: str) -> dict:
   #AUの時系列
   au_series = pd.DataFrame({"frame": df["frame"], "time": df["timestamp"]})
   for au in AU_LABELS:
-    au_series[au] = df[au + "_r"].astype(float).where(df["success"])
-
-  #特徴点の座標
-  x_cols = ["x_" + str(i) for i in range(68)]
-  y_cols = ["y_" + str(i) for i in range(68)]
-  add_range("特徴点の座標", "x 座標", "px", ok[x_cols].to_numpy().ravel())
-  add_range("特徴点の座標", "y 座標", "px", ok[y_cols].to_numpy().ravel())
-  add_range("特徴点の座標", "顔の幅", "px", ok["face_width"])
-  add_range("特徴点の座標", "顔の高さ", "px", ok["face_height"])
-
-  #重要な値
-  add_range("アバター用", "口の開き", "比", ok["mouth_open"])#口の上下幅
-  add_range("アバター用", "右目の開き", "比", ok["eye_open_right"])#目の上下幅
-  add_range("アバター用", "左目の開き", "比", ok["eye_open_left"])
+    au_series[au] = filtered_df[au + "_r"].astype(float).to_numpy()
+    au_series[au + "_blank"] = df[au + "_r"].astype(float).where(df["success"])
 
   #まばたきの回数
   blink = df["AU45_c"].where(df["success"], 0)
@@ -228,13 +276,100 @@ def summarize_openface(df: pd.DataFrame, video_name: str) -> dict:
     "blink_count": blink_count,
     "blinks_per_minute": clean(blinks_per_minute),
     "value_ranges": value_ranges,
+    "filtered_value_ranges": filtered_value_ranges,
+    "blank_reasons": blank_reasons,
     "au_changes": au_changes,
     "au_series": to_records(downsample_grouped(au_series, "max")),
     "timeline": to_records(timeline.rename(columns = {"timestamp": "time"})),
   }
 
+#特徴点のズレから、一定ズレを引く
+def calc_landmark_offsets(openface_df: pd.DataFrame, mediapipe_df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
+
+  merged = openface_df.merge(mediapipe_df, on = "frame", how = "left", suffixes = ("_of", "_mp"))
+  of_success = merged["success_of"] == 1
+  mp_success = merged["success_mp"] == True
+  both_success = of_success & mp_success
+  reliable = both_success & (merged["confidence"].astype(float) > CONFIDENCE_THRESHOLD)
+
+  yaw = merged["yaw"].astype(float)
+  pitch = merged["pitch"].astype(float)
+  frontal = reliable & (yaw.abs() <= FRONTAL_MAX_DEG) & (pitch.abs() <= FRONTAL_MAX_DEG)
+
+  short_side = np.minimum(merged["video_width"].astype(float), merged["video_height"].astype(float))
+
+  #目尻距離の計算
+  eye_distance = np.sqrt(
+    (merged["eye_left_outer_x"].astype(float) - merged["eye_right_outer_x"].astype(float)) ** 2
+    + (merged["eye_left_outer_y"].astype(float) - merged["eye_right_outer_y"].astype(float)) ** 2
+    + (merged["eye_left_outer_z"].astype(float) - merged["eye_right_outer_z"].astype(float)) ** 2
+  ).where(mp_success)
+  eye_distance = eye_distance.rolling(EYE_DISTANCE_WINDOW, min_periods = 1).median()
+
+  offsets = pd.DataFrame({
+    "frame": merged["frame"],
+    "time": merged["timestamp"],
+    "yaw": yaw,
+    "pitch": pitch,
+    "both_success": both_success,
+    "reliable": reliable,
+  })
+  bias = {}
+  for of_index, mp_name in LANDMARK_PAIRS.items():
+    diff_x = merged["x_" + str(of_index)].astype(float) / short_side - merged[mp_name + "_x"].astype(float)
+    diff_y = merged["y_" + str(of_index)].astype(float) / short_side - merged[mp_name + "_y"].astype(float)
+    diff_x = (diff_x / eye_distance * 100).where(both_success)
+    diff_y = (diff_y / eye_distance * 100).where(both_success)
+
+    #正面に近いコマでの一定ズレ
+    bias_x = diff_x[frontal].median()
+    bias_y = diff_y[frontal].median()
+    bias[mp_name] = {"dx": clean(bias_x), "dy": clean(bias_y)}
+    offsets[mp_name + "_raw"] = np.hypot(diff_x, diff_y)
+
+    #一定ズレを引く
+    diff_x = diff_x - (0 if pd.isna(bias_x) else bias_x)
+    diff_y = diff_y - (0 if pd.isna(bias_y) else bias_y)
+    offsets[mp_name] = np.hypot(diff_x, diff_y)
+    offsets[mp_name + "_dx"] = diff_x
+    offsets[mp_name + "_dy"] = diff_y
+
+  bias["frontal_frame_count"] = int(frontal.sum())
+
+  return offsets, bias
+
+#顔の向きの区分ごとにズレを集計する
+def summarize_by_direction(offsets: pd.DataFrame, angle_col: str) -> list[dict]:
+
+  angle = offsets[angle_col]
+  boundary = DIRECTION_BOUNDARY_DEG
+  buckets = [
+    ("-" + str(boundary) + "°未満", angle < -boundary),
+    ("±" + str(boundary) + "°以内", angle.abs() <= boundary),
+    ("+" + str(boundary) + "°より大きい", angle > boundary),
+  ]
+
+  result = []
+  for label, in_bucket in buckets:
+    rows = offsets["reliable"] & in_bucket
+    frame_count = int(rows.sum())
+    enough = frame_count >= DIRECTION_MIN_FRAMES
+
+    landmarks = []
+    for mp_name in LANDMARK_PAIRS.values():
+      error = offsets.loc[rows, mp_name]
+      landmarks.append({
+        "label": mp_name,
+        "mean_error_percent": clean(error.mean()) if enough else None,
+        "p95_error_percent": clean(error.quantile(0.95)) if enough else None,
+      })
+
+    result.append({"label": label, "frame_count": frame_count, "landmarks": landmarks})
+
+  return result
+
 #OpenとMediの結果を比較する(speaker)
-def compare_with_mediapipe(openface_df: pd.DataFrame, mediapipe_df: pd.DataFrame) -> dict:
+def compare_with_mediapipe(openface_df: pd.DataFrame, mediapipe_df: pd.DataFrame, offsets: pd.DataFrame, bias: dict) -> dict:
 
   of = add_derived_columns(openface_df)
   merged = of.merge(mediapipe_df, on = "frame", suffixes = ("_of", "_mp"))
@@ -287,28 +422,31 @@ def compare_with_mediapipe(openface_df: pd.DataFrame, mediapipe_df: pd.DataFrame
     })
 
   #特徴点のズレ
-  both_success = of_success & mp_success
-  short_side = np.minimum(merged["video_width"].astype(float), merged["video_height"].astype(float))
-  eye_distance = np.hypot(merged["x_45"] - merged["x_36"], merged["y_45"] - merged["y_36"]) / short_side
+  reliable = offsets["reliable"]
+  both_success = offsets["both_success"]
   landmarks = []
-  landmark_series = pd.DataFrame({"frame": merged["frame"], "time": merged["timestamp"]})
+  landmark_series = offsets[["frame", "time"]].copy()
   for of_index, mp_name in LANDMARK_PAIRS.items():
-    diff_x = merged["x_" + str(of_index)] / short_side - merged[mp_name + "_x"].astype(float)
-    diff_y = merged["y_" + str(of_index)] / short_side - merged[mp_name + "_y"].astype(float)
-    diff_x = (diff_x / eye_distance * 100).where(both_success)
-    diff_y = (diff_y / eye_distance * 100).where(both_success)
-    error = np.hypot(diff_x, diff_y)
+    error = offsets[mp_name].where(reliable)
+    diff_x = offsets[mp_name + "_dx"].where(reliable)
+    diff_y = offsets[mp_name + "_dy"].where(reliable)
     landmarks.append({
       "label": mp_name,
       "openface_index": of_index,
       "mean_error_percent": clean(error.mean()),
       "p95_error_percent": clean(error.quantile(0.95)),
+      "raw_mean_error_percent": clean(offsets[mp_name + "_raw"].where(reliable).mean()),
       "mean_dx_percent": clean(diff_x.mean()),
       "mean_dy_percent": clean(diff_y.mean()),
+      "bias_dx_percent": bias[mp_name]["dx"],
+      "bias_dy_percent": bias[mp_name]["dy"],
     })
     landmark_series[mp_name] = error
     landmark_series[mp_name + "_dx"] = diff_x
     landmark_series[mp_name + "_dy"] = diff_y
+    landmark_series[mp_name + "_blank"] = offsets[mp_name].where(both_success)
+    landmark_series[mp_name + "_dx_blank"] = offsets[mp_name + "_dx"].where(both_success)
+    landmark_series[mp_name + "_dy_blank"] = offsets[mp_name + "_dy"].where(both_success)
 
   #グラフ用の時系列データ
   series = pd.DataFrame({"frame": merged["frame"], "time": merged["timestamp"]})
@@ -322,6 +460,11 @@ def compare_with_mediapipe(openface_df: pd.DataFrame, mediapipe_df: pd.DataFrame
     "head_angles": head_angles,
     "head_positions": head_positions,
     "landmarks": landmarks,
+    "frontal_frame_count": bias["frontal_frame_count"],
+    "landmark_by_direction": {
+      "yaw": summarize_by_direction(offsets, "yaw"),
+      "pitch": summarize_by_direction(offsets, "pitch"),
+    },
     "landmark_error_series": to_records(downsample_grouped(landmark_series, "mean")),
     "head_angle_series": to_records(downsample(series)),
     "not_comparable": NOT_COMPARABLE,

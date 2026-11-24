@@ -15,6 +15,7 @@ type TooltipItem = {
   name?: string | number
   value?: unknown
   color?: string
+  dataKey?: unknown
 }
 
 type SeriesTooltipProps = {
@@ -27,11 +28,21 @@ type SeriesTooltipProps = {
 function SeriesTooltip({ active, label, payload, unit }: SeriesTooltipProps) {
   if (!active || !payload || payload.length === 0) return null
 
+  //空欄にしたコマの線が点線
+  const items = payload.filter((item) => {
+    if (item.value === null || item.value === undefined) return false
+    const key = String(item.dataKey)
+    if (!key.endsWith('_blank')) return true
+    const solid = payload.find((other) => String(other.dataKey) === key.slice(0, -'_blank'.length))
+    return solid?.value === null || solid?.value === undefined
+  })
+  if (items.length === 0) return null
+
   return (
     <div className="series-tooltip">
       <p>{Number(label).toFixed(2)} 秒</p>
-      {payload.map((item) => (
-        <p key={item.name}>
+      {items.map((item) => (
+        <p key={String(item.dataKey)}>
           <span className="swatch" style={{ background: item.color }} />
           {item.name}: {Number(item.value).toFixed(2)}
           {unit}
@@ -156,18 +167,32 @@ function SeriesChart({
           {slots.map((key, index) => {
             const option = options.find((item) => item.key === key)
             if (!option) return null
-            return (
+            const dataKey = option.key + keySuffix
+            const color = `var(--series-${index + 1})`
+            return [
+              //空欄にしたコマ(点線・実線の下)
+              <Line
+                key={option.key + '_blank'}
+                type="linear"
+                dataKey={dataKey + '_blank'}
+                name={option.label + '(空欄)'}
+                stroke={color}
+                strokeWidth={2}
+                strokeDasharray="4 3"
+                dot={false}
+                isAnimationActive={false}
+              />,
               <Line
                 key={option.key}
                 type="linear"
-                dataKey={option.key + keySuffix}
+                dataKey={dataKey}
                 name={option.label}
-                stroke={`var(--series-${index + 1})`}
+                stroke={color}
                 strokeWidth={2}
                 dot={false}
                 isAnimationActive={false}
-              />
-            )
+              />,
+            ]
           })}
         </LineChart>
       </ResponsiveContainer>

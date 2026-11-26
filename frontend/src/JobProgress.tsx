@@ -1,7 +1,5 @@
 import { useEffect, useState } from 'react'
 import type { Dispatch, SetStateAction } from 'react'
-import VideoResult from './VideoResult'
-import type { VideoResultData } from './VideoResult'
 
 type Role = 'speaker' | 'listener'
 
@@ -14,6 +12,7 @@ type VideoEntry = {
   status: VideoStatus
   step: string
   error?: string
+  warnings?: string[]
 }
 
 export type Job = {
@@ -36,7 +35,6 @@ const ROLE_LABELS: Record<Role, string> = {
 //各動画の処理状態と結果を表示する
 function JobProgress({ job, setJob }: JobProgressProps) {
   const [message, setMessage] = useState('')
-  const [result, setResult] = useState<VideoResultData | null>(null)
 
   const jobId = job.job_id
   const running = job.status === 'processing'
@@ -58,19 +56,6 @@ function JobProgress({ job, setJob }: JobProgressProps) {
     return () => clearInterval(timer)
   }, [jobId, running, setJob])
 
-  async function showResult(video: VideoEntry) {
-    setMessage('')
-    try {
-      const response = await fetch(
-        `/api/video-results/${video.role}/${encodeURIComponent(video.stem)}`,
-      )
-      if (!response.ok) throw new Error(`HTTP ${response.status}`)
-      setResult(await response.json())
-    } catch {
-      setMessage('結果を取得できませんでした')
-    }
-  }
-
   const videos = job.videos
   const finishedCount = videos.filter(
     (video) => video.status !== 'waiting' && video.status !== 'processing',
@@ -88,7 +73,6 @@ function JobProgress({ job, setJob }: JobProgressProps) {
             <th>区分</th>
             <th>動画</th>
             <th>状態</th>
-            <th>結果</th>
           </tr>
         </thead>
         <tbody>
@@ -99,24 +83,14 @@ function JobProgress({ job, setJob }: JobProgressProps) {
               <td className={video.status === 'error' ? 'error' : ''}>
                 {video.step}
                 {video.error && <span className="detail">{video.error}</span>}
-              </td>
-              <td>
-                {(video.status === 'done' || video.status === 'skipped') && (
-                  <button
-                    type="button"
-                    className="result-button"
-                    onClick={() => showResult(video)}
-                  >
-                    結果を見る
-                  </button>
-                )}
+                {video.warnings?.map((warning) => (
+                  <span key={warning} className="detail warning">⚠ {warning}</span>
+                ))}
               </td>
             </tr>
           ))}
         </tbody>
       </table>
-
-      {result && <VideoResult result={result} />}
     </div>
   )
 }

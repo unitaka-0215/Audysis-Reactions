@@ -16,6 +16,7 @@ dependencies = [
     "opencv-python>=5.0.0.93",
     "pandas>=3.0.6",
     "python-multipart>=0.0.32",
+    "sqlite-utils>=4.2.1",
     "uvicorn[standard]>=0.54.0",
 ]
 

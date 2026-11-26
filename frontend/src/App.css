@@ -305,6 +305,10 @@
     word-break: break-all;
   }
 
+  .detail.warning {
+    color: #d97706;
+  }
+
   .video-result {
     display: flex;
     flex-direction: column;

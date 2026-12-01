@@ -63,7 +63,7 @@ function FolderProcess() {
       <button
         type="button"
         className="start-button"
-        disabled={(!speakerDir.trim() && !listenerDir.trim()) || starting || running}
+        disabled={!speakerDir.trim() || !listenerDir.trim() || starting || running}
         onClick={startProcess}
       >
         {starting ? '登録中…' : running ? '処理中…' : '一気に前処理'}

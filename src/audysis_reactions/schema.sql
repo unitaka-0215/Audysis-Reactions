@@ -86,6 +86,13 @@ CREATE TABLE IF NOT EXISTS session_stages (
     PRIMARY KEY (session_id, stage_id, role)
 );
 
+-- ジョブの動作記録
+CREATE TABLE IF NOT EXISTS workers (
+    id TEXT PRIMARY KEY,
+    pid INTEGER NOT NULL,
+    heartbeat_at TEXT NOT NULL
+);
+
 -- 切り出した場面
 CREATE TABLE IF NOT EXISTS clips (
     id TEXT PRIMARY KEY,

@@ -2,11 +2,18 @@ import { useState, useRef, useMemo, useEffect } from 'react'
 import type { ChangeEvent } from 'react'
 import './App.css'
 import FolderProcess from './FolderProcess'
+import GpuPage from './GpuPage'
 import ResetData from './ResetData'
 import SessionProgress from './SessionProgress'
 import type { StartResult } from './SessionProgress'
 
 type UploadStatus = 'idle' | 'uploading' | 'done' | 'error'
+
+type Page = 'preprocess' | 'gpu'
+
+function pageFromHash(): Page {
+  return window.location.hash === '#/gpu' ? 'gpu' : 'preprocess'
+}
 
 type VideoInputProps = {
   label: string
@@ -69,14 +76,21 @@ function App() {
   const [start, setStart] = useState<StartResult | null>(null)
   const [startCount, setStartCount] = useState(0)
   const [running, setRunning] = useState(false)
+  const [page, setPage] = useState<Page>(pageFromHash)
+
+  useEffect(() => {
+    const onHashChange = () => setPage(pageFromHash())
+    window.addEventListener('hashchange', onHashChange)
+    return () => window.removeEventListener('hashchange', onHashChange)
+  }, [])
 
   async function uploadVideos() {
-    if (!speakerMove && !listenerMove) return
+    if (!speakerMove || !listenerMove) return
 
     //選択された動画を送る
     const formData = new FormData()
-    if (speakerMove) formData.append('speaker', speakerMove)
-    if (listenerMove) formData.append('listener', listenerMove)
+    formData.append('speaker', speakerMove)
+    formData.append('listener', listenerMove)
 
     setStatus('uploading')
     try {
@@ -99,6 +113,11 @@ function App() {
 
   return (
     <>
+      <nav className="page-nav">
+        <a href="#/" className={page === 'preprocess' ? 'active' : ''}>前処理</a>
+        <a href="#/gpu" className={page === 'gpu' ? 'active' : ''}>GPU処理・結果の確認</a>
+      </nav>
+      <div hidden={page !== 'preprocess'}>
       <section id="upload">
         <h2>個別に前処理</h2>
         <div className="video-inputs">
@@ -116,11 +135,14 @@ function App() {
         <button
           type="button"
           className="upload-button"
-          disabled={(!speakerMove && !listenerMove) || status === 'uploading' || running}
+          disabled={!speakerMove || !listenerMove || status === 'uploading' || running}
           onClick={uploadVideos}
         >
           {buttonLabel}
         </button>
+        {(!speakerMove || !listenerMove) && (
+          <p className="note">話し手と聞き手の動画を両方選んでください</p>
+        )}
         {status === 'error' && (
           <p className="status error">アップロードに失敗しました</p>
         )}
@@ -128,6 +150,8 @@ function App() {
       </section>
       <FolderProcess />
       <ResetData />
+      </div>
+      {page === 'gpu' && <GpuPage />}
     </>
   )
 }

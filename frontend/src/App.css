@@ -277,8 +277,56 @@
   }
 }
 
+/* ページの切り替え */
+.page-nav {
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+  padding: 16px;
+
+  a {
+    padding: 6px 14px;
+    border-radius: 6px;
+    color: var(--text-h);
+    text-decoration: none;
+    border: 2px solid transparent;
+
+    &:hover {
+      border-color: var(--accent-border);
+    }
+    &.active {
+      color: var(--accent);
+      background: var(--accent-bg);
+    }
+  }
+}
+
+#gpu {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+  padding: 32px;
+  border-top: 1px solid var(--border);
+
+  .progress {
+    font-family: var(--mono);
+    font-size: 13px;
+    white-space: nowrap;
+  }
+}
+
 /* 各セッションの処理状態 */
 .session-progress {
+  .status.warning {
+    color: #d97706;
+  }
+
+  .note {
+    margin: 0;
+    font-size: 14px;
+  }
+
   display: flex;
   flex-direction: column;
   align-items: center;

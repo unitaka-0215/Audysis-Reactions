@@ -2,8 +2,9 @@ import { useState, useRef, useMemo, useEffect } from 'react'
 import type { ChangeEvent } from 'react'
 import './App.css'
 import FolderProcess from './FolderProcess'
-import JobProgress from './JobProgress'
-import type { Job } from './JobProgress'
+import ResetData from './ResetData'
+import SessionProgress from './SessionProgress'
+import type { StartResult } from './SessionProgress'
 
 type UploadStatus = 'idle' | 'uploading' | 'done' | 'error'
 
@@ -65,9 +66,9 @@ function App() {
   const [speakerMove, setSpeakerMove] = useState<File | null>(null)
   const [listenerMove, setListenerMove] = useState<File | null>(null)
   const [status, setStatus] = useState<UploadStatus>('idle')
-  const [job, setJob] = useState<Job | null>(null)
-
-  const running = job?.status === 'processing'
+  const [start, setStart] = useState<StartResult | null>(null)
+  const [startCount, setStartCount] = useState(0)
+  const [running, setRunning] = useState(false)
 
   async function uploadVideos() {
     if (!speakerMove && !listenerMove) return
@@ -84,8 +85,8 @@ function App() {
         body: formData,
       })
       if (!response.ok) throw new Error(`HTTP ${response.status}`)
-      const body = await response.json()
-      setJob({ job_id: body.job_id, status: 'processing', videos: body.videos })
+      setStart(await response.json())
+      setStartCount((count) => count + 1)
       setStatus('done')
     } catch {
       setStatus('error')
@@ -93,7 +94,7 @@ function App() {
   }
 
   let buttonLabel = '個別に前処理'
-  if (status === 'uploading') buttonLabel = 'アップロード中…'
+  if (status === 'uploading') buttonLabel = 'アップロード・登録中…'
   else if (running) buttonLabel = '処理中…'
 
   return (
@@ -123,9 +124,10 @@ function App() {
         {status === 'error' && (
           <p className="status error">アップロードに失敗しました</p>
         )}
-        {job && <JobProgress key={job.job_id} job={job} setJob={setJob} />}
+        {start && <SessionProgress key={startCount} start={start} onRunningChange={setRunning} />}
       </section>
       <FolderProcess />
+      <ResetData />
     </>
   )
 }

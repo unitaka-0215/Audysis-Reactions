@@ -7,10 +7,8 @@ import numpy as np
 import mediapipe as mp
 import pandas as pd
 from mediapipe.tasks.python import vision, BaseOptions
+from audysis_reactions.output import write_output
 MODEL_PATH = "models/mediaPipeModels/face_landmarker.task"
-OUTPUT_30FPS_DIR = Path("data/30fpsRaw")
-#CSVの保存先
-NORMALIZE_CSV_DIR = Path.home() / "Audysis-Output" / "Mediapipe-Output"
 
 
 SPEED_FRAMES = 2
@@ -69,23 +67,26 @@ def get_video_info(path: str) -> dict:
     "video_now_time": video_now_time
   }
 
+def fps_output_path(path: str | Path, output_dir: Path) -> Path:
+  return output_dir / (Path(path).stem + "-30fps.mp4")
+
 #動画を30fpsに変換・保存する
-def convert_30fps(path: str | Path, output_dir: Path = OUTPUT_30FPS_DIR) -> Path:
+def convert_30fps(path: str | Path, output_dir: Path) -> Path:
 
   input_path = Path(path)
-  output_path = output_dir / (input_path.stem + "30fps.mp4")
-  output_dir.mkdir(parents = True, exist_ok = True)
+  output_path = fps_output_path(input_path, output_dir)
 
-  command = [
-    "ffmpeg", "-y",
-    "-i", str(input_path),
-    "-vf", "fps=30",
-    "-c:v", "libx264",
-    "-crf", "18",
-    "-c:a", "copy",
-    str(output_path)
-  ]
-  subprocess.run(command, check = True)
+  with write_output(output_path) as temp_path:
+    command = [
+      "ffmpeg", "-y",
+      "-i", str(input_path),
+      "-vf", "fps=30",
+      "-c:v", "libx264",
+      "-crf", "18",
+      "-c:a", "copy",
+      str(temp_path)
+    ]
+    subprocess.run(command, check = True)
 
   return output_path
 
@@ -321,13 +322,17 @@ def blank_failed_frames(df: pd.DataFrame) -> pd.DataFrame:
   return df
 
 
-#「動画名-normalize.csv」で保存する
-def save_normalize_csv(df: pd.DataFrame, video_name: str, output_dir: Path = NORMALIZE_CSV_DIR) -> Path:
+#正規化したCSVの保存先
+def normalize_output_path(video_name: str, output_dir: Path) -> Path:
+  return output_dir / (Path(video_name).stem + "-normalize.csv")
 
-  output_dir.mkdir(parents = True, exist_ok = True)
-  output_path = output_dir / (Path(video_name).stem + "-normalize.csv")
+#「動画名-normalize.csv」で保存する
+def save_normalize_csv(df: pd.DataFrame, video_name: str, output_dir: Path) -> Path:
+
+  output_path = normalize_output_path(video_name, output_dir)
   df = blank_failed_frames(df)
-  df.to_csv(output_path, index = False)
+  with write_output(output_path) as temp_path:
+    df.to_csv(temp_path, index = False)
 
   return output_path
 

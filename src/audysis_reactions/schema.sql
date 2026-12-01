@@ -1,8 +1,12 @@
--- セッション
+-- セッションの組と状態
 CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL UNIQUE,
+    speaker_video_id TEXT,
+    listener_video_id TEXT,
     status TEXT NOT NULL,
+    stages_done INTEGER NOT NULL DEFAULT 0,
+    stages_total INTEGER NOT NULL DEFAULT 0,
     settings TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -43,21 +47,24 @@ CREATE TABLE IF NOT EXISTS persons (
     video_id TEXT NOT NULL REFERENCES videos(id)
 );
 
--- 工程
+-- 工程(処理媒体と処理内容)
 CREATE TABLE IF NOT EXISTS stages (
     id TEXT PRIMARY KEY,
     label TEXT NOT NULL,
     role TEXT NOT NULL CHECK (role IN ('each', 'speaker', 'listener', 'common')),
+    device TEXT NOT NULL DEFAULT 'cpu' CHECK (device IN ('cpu', 'gpu', 'manual')),
+    version INTEGER NOT NULL DEFAULT 1,
     output_folder TEXT,
     sort_order INTEGER NOT NULL
 );
 
--- 工程の開始条件
-CREATE TABLE IF NOT EXISTS stage_dependencies (
-    stage_id TEXT NOT NULL REFERENCES stages(id),
-    requires_stage_id TEXT NOT NULL REFERENCES stages(id),
-    requires_role TEXT CHECK (requires_role IN ('speaker', 'listener')),
-    PRIMARY KEY (stage_id, requires_stage_id)
+-- 工程の流れ
+CREATE TABLE IF NOT EXISTS stage_flows (
+    from_stage_id TEXT NOT NULL REFERENCES stages(id),
+    from_role TEXT CHECK (from_role IN ('speaker', 'listener')),
+    to_stage_id TEXT NOT NULL REFERENCES stages(id),
+    device TEXT,
+    PRIMARY KEY (from_stage_id, to_stage_id)
 );
 
 -- セッションごとの工程の進捗
@@ -65,42 +72,79 @@ CREATE TABLE IF NOT EXISTS session_stages (
     session_id TEXT NOT NULL REFERENCES sessions(id),
     stage_id TEXT NOT NULL REFERENCES stages(id),
     role TEXT NOT NULL CHECK (role IN ('speaker', 'listener', 'common')),
-    status TEXT NOT NULL,
+    device TEXT NOT NULL DEFAULT 'cpu' CHECK (device IN ('cpu', 'gpu', 'manual')),
+    status TEXT NOT NULL CHECK (status IN ('waiting', 'ready', 'processing', 'done', 'error')),
+    version INTEGER,
     estimated_sec REAL,
+    ready_at TEXT,
     started_at TEXT,
     finished_at TEXT,
     actual_sec REAL,
+    clips_done INTEGER,
+    clips_total INTEGER,
     error TEXT,
     PRIMARY KEY (session_id, stage_id, role)
 );
 
+-- 切り出した場面
+CREATE TABLE IF NOT EXISTS clips (
+    id TEXT PRIMARY KEY,
+    video_id TEXT NOT NULL REFERENCES videos(id),
+    start_frame INTEGER NOT NULL,
+    end_frame INTEGER NOT NULL,
+    vlm_judge_count INTEGER NOT NULL DEFAULT 0,
+    vlm_extra_judged INTEGER NOT NULL DEFAULT 0 CHECK (vlm_extra_judged IN (0, 1)),
+    random_negative INTEGER NOT NULL DEFAULT 0 CHECK (random_negative IN (0, 1)),
+    UNIQUE (video_id, start_frame, end_frame)
+);
+
+-- 工程を行ったフレームの範囲
+CREATE TABLE IF NOT EXISTS processed_frames (
+    video_id TEXT NOT NULL REFERENCES videos(id),
+    stage_id TEXT NOT NULL REFERENCES stages(id),
+    start_frame INTEGER NOT NULL,
+    end_frame INTEGER NOT NULL,
+    PRIMARY KEY (video_id, stage_id, start_frame)
+);
+
 -- 工程の定義
-INSERT INTO stages (id, label, role, output_folder, sort_order) VALUES
-    ('validate', '動画の検証', 'each', 'input', 1),
-    ('speaker_video', '話し手30fps変換', 'speaker', 'video', 2),
-    ('speaker_audio', '音声抽出', 'speaker', 'audio', 3),
-    ('transcript', '文字起こし', 'speaker', 'transcript', 4),
-    ('listener_video', '聞き手30fps変換', 'listener', 'features', 5),
-    ('features', 'MediaPipe解析', 'listener', 'features', 6),
-    ('clips', 'クリップ切出し', 'listener', 'clips', 7),
-    ('labels', 'ラベル付け', 'common', 'labels', 8),
-    ('review', 'レビュー', 'common', 'review', 9),
-    ('dataset', 'データセット作成', 'common', 'dataset', 10)
+INSERT INTO stages (id, label, role, device, version, output_folder, sort_order) VALUES
+    ('validate', '動画の検証', 'each', 'cpu', 1, 'input', 1),
+    ('speaker_video', '話し手30fps変換', 'speaker', 'cpu', 1, 'video', 2),
+    ('speaker_audio', '音声抽出', 'speaker', 'cpu', 1, 'audio', 3),
+    ('transcript', '文字起こし', 'speaker', 'gpu', 1, 'transcript', 4),
+    ('listener_video', '聞き手30fps変換', 'listener', 'cpu', 1, 'features', 5),
+    ('features', 'MediaPipe解析', 'listener', 'cpu', 1, 'features', 6),
+    ('gaze', '視線推定', 'listener', 'gpu', 1, 'gaze', 7),
+    ('background', '背景除去', 'listener', 'gpu', 1, 'background', 8),
+    ('clips', 'クリップ切出し', 'listener', 'cpu', 1, 'clips', 9),
+    ('actions', '動作観察', 'listener', 'gpu', 1, 'actions', 10),
+    ('labels', '発話・行動の分類と対応付け(LLM)', 'common', 'gpu', 1, 'labels', 11),
+    ('review', 'レビュー', 'common', 'manual', 1, 'review', 12),
+    ('dataset', 'データセット作成', 'common', 'cpu', 1, 'dataset', 13)
 ON CONFLICT (id) DO UPDATE SET
     label = excluded.label,
     role = excluded.role,
+    device = excluded.device,
+    version = excluded.version,
     output_folder = excluded.output_folder,
     sort_order = excluded.sort_order;
 
--- 工程の開始条件
-INSERT OR IGNORE INTO stage_dependencies (stage_id, requires_stage_id, requires_role) VALUES
-    ('speaker_video', 'validate', 'speaker'),
-    ('speaker_audio', 'speaker_video', NULL),
-    ('transcript', 'speaker_audio', NULL),
-    ('listener_video', 'validate', 'listener'),
-    ('features', 'listener_video', NULL),
-    ('clips', 'features', NULL),
-    ('labels', 'transcript', NULL),
-    ('labels', 'clips', NULL),
-    ('review', 'labels', NULL),
-    ('dataset', 'review', NULL);
+-- 工程の流れ（ファイル内容の置き換え）
+DELETE FROM stage_flows;
+INSERT INTO stage_flows (from_stage_id, from_role, to_stage_id) VALUES
+    ('validate', 'speaker', 'speaker_video'),
+    ('speaker_video', NULL, 'speaker_audio'),
+    ('speaker_audio', NULL, 'transcript'),
+    ('transcript', NULL, 'labels'),
+    ('validate', 'listener', 'listener_video'),
+    ('listener_video', NULL, 'features'),
+    ('listener_video', NULL, 'gaze'),
+    ('listener_video', NULL, 'background'),
+    ('features', NULL, 'clips'),
+    ('clips', NULL, 'actions'),
+    ('background', NULL, 'actions'),
+    ('gaze', NULL, 'labels'),
+    ('actions', NULL, 'labels'),
+    ('labels', NULL, 'review'),
+    ('review', NULL, 'dataset');

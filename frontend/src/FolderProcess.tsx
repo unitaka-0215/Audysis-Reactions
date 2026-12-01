@@ -1,15 +1,15 @@
 import { useState } from 'react'
-import JobProgress from './JobProgress'
-import type { Job } from './JobProgress'
+import SessionProgress from './SessionProgress'
+import type { StartResult } from './SessionProgress'
 
 function FolderProcess() {
   const [speakerDir, setSpeakerDir] = useState('')
   const [listenerDir, setListenerDir] = useState('')
-  const [job, setJob] = useState<Job | null>(null)
+  const [start, setStart] = useState<StartResult | null>(null)
+  const [startCount, setStartCount] = useState(0)
+  const [running, setRunning] = useState(false)
   const [starting, setStarting] = useState(false)
   const [message, setMessage] = useState('')
-
-  const running = job?.status === 'processing'
 
   async function startProcess() {
     setStarting(true)
@@ -28,7 +28,8 @@ function FolderProcess() {
         setMessage(body.detail ?? '処理を開始できませんでした')
         return
       }
-      setJob({ job_id: body.job_id, status: 'processing', videos: body.videos })
+      setStart(body)
+      setStartCount((count) => count + 1)
     } catch {
       setMessage('処理を開始できませんでした')
     } finally {
@@ -65,11 +66,11 @@ function FolderProcess() {
         disabled={(!speakerDir.trim() && !listenerDir.trim()) || starting || running}
         onClick={startProcess}
       >
-        {running ? '処理中…' : '一気に前処理'}
+        {starting ? '登録中…' : running ? '処理中…' : '一気に前処理'}
       </button>
       {message && <p className="status error">{message}</p>}
 
-      {job && <JobProgress key={job.job_id} job={job} setJob={setJob} />}
+      {start && <SessionProgress key={startCount} start={start} onRunningChange={setRunning} />}
     </section>
   )
 }

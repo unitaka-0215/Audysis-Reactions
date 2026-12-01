@@ -1,20 +1,24 @@
 import hashlib
 import json
+import re
 import shutil
 import sqlite3
 import statistics
 import subprocess
+import threading
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from sqlite_utils import Database
+from audysis_reactions.output import write_output
 
 #セッションと記録の保存
 AUDYSIS_DIR = Path.home() / "Audysis-Output"
 DB_PATH = AUDYSIS_DIR / "audysis.db"
 UPLOAD_TMP_DIR = AUDYSIS_DIR / "_uploads"
+SESSIONS_DIR = AUDYSIS_DIR / "Session"
 
 #表の定義
 SCHEMA_PATH = Path(__file__).parent / "schema.sql"
@@ -22,7 +26,7 @@ SCHEMA_PATH = Path(__file__).parent / "schema.sql"
 #フォルダ構造
 SESSION_FOLDERS = {
     "speaker": ["input", "video", "audio", "transcript"],
-    "listener": ["input", "features", "clips"],
+    "listener": ["input", "features", "gaze", "background", "clips", "actions"],
     "common": ["labels", "review", "dataset"],
 }
 
@@ -30,6 +34,13 @@ SESSION_FOLDERS = {
 OUTPUT_FOLDERS = {"speaker": "video", "listener": "features"}
 
 ROLE_LABELS = {"speaker": "話し手", "listener": "聞き手"}
+
+ROLE_WORDS = {
+    "speaker": ["speaker", "speeker", "話し手"],
+    "listener": ["listener", "listner", "lisner", "聞き手"],
+}
+
+JSON_LOCK = threading.Lock()
 
 #動画確認の基準
 MIN_FPS = 24
@@ -61,12 +72,31 @@ INFO_COLUMNS = [
     "size_bytes",
     ]
 
+#DBに追加する列
+ADDED_COLUMNS = [
+    ("videos", "frame_interval", str, None),
+    ("videos", "warnings", str, None),
+    ("videos", "estimates", str, None),
+    ("sessions", "speaker_video_id", str, None),
+    ("sessions", "listener_video_id", str, None),
+    ("sessions", "stages_done", int, 0),
+    ("sessions", "stages_total", int, 0),
+    ("stages", "device", str, "cpu"),
+    ("stages", "version", int, 1),
+    ("session_stages", "device", str, "cpu"),
+    ("session_stages", "version", int, None),
+    ("session_stages", "ready_at", str, None),
+    ("session_stages", "clips_done", int, None),
+    ("session_stages", "clips_total", int, None),
+    ("stage_flows", "device", str, None),
+]
+
 
 def now() -> str:
     return datetime.now().astimezone().isoformat(timespec = "seconds")
 
 def session_dir(session_name: str) -> Path:
-    return AUDYSIS_DIR / session_name
+    return SESSIONS_DIR / session_name
 
 @contextmanager
 def open_db() -> Iterator[Database]:
@@ -82,9 +112,19 @@ def open_db() -> Iterator[Database]:
 def init_db():
     with open_db() as db:
         db.executescript(SCHEMA_PATH.read_text(encoding = "utf-8"))
-        for column in ["frame_interval", "warnings", "estimates"]:
-            if column not in db["videos"].columns_dict:
-                db["videos"].add_column(column, str)
+        for table, column, kind, default in ADDED_COLUMNS:
+            if column not in db[table].columns_dict:
+                db[table].add_column(column, kind, not_null_default = default)
+        set_flow_devices(db)
+
+#処理する装置を記録する
+def set_flow_devices(db: Database):
+    devices = {stage["id"]: stage["device"] for stage in db["stages"].rows}
+    for flow in list(db["stage_flows"].rows):
+        before = devices[flow["from_stage_id"]]
+        after = devices[flow["to_stage_id"]]
+        device = before if before == after else before + "→" + after
+        db["stage_flows"].update((flow["from_stage_id"], flow["to_stage_id"]), {"device": device})
 
 #セッション内の動画
 def session_videos(db: Database, session_id: str) -> list[dict]:
@@ -229,10 +269,11 @@ def create_session(db: Database, base_name: str) -> tuple[str, str]:
 #動画をセッションに記録する
 def add_video(db: Database, session_id: str, session_name: str, role: str, source: Path, file_hash: str, checked: dict, move: bool) -> str:
     input_path = session_dir(session_name) / role / "input" / source.name
-    if move:
-        shutil.move(source, input_path)
-    else:
-        shutil.copy2(source, input_path)
+    with write_output(input_path) as temp_path:
+        if move:
+            shutil.move(source, temp_path)
+        else:
+            shutil.copy2(source, temp_path)
 
     video_id = uuid.uuid4().hex
     db["videos"].insert({
@@ -264,10 +305,13 @@ def add_video_stages(db: Database, session_id: str, role: str, estimates: dict):
             "session_id": session_id,
             "stage_id": stage["id"],
             "role": role,
+            "device": stage["device"],
             "status": "done" if validated else "waiting",
+            "version": stage["version"],
             "estimated_sec": estimates.get(stage["id"]),
             "started_at": time if validated else None,
             "finished_at": time if validated else None,
+            "actual_sec": 0 if validated else None,
         }, replace = True)
 
 #セッションの工程を登録する
@@ -277,7 +321,9 @@ def add_common_stages(db: Database, session_id: str):
             "session_id": session_id,
             "stage_id": stage["id"],
             "role": "common",
+            "device": stage["device"],
             "status": "waiting",
+            "version": stage["version"],
         }, ignore = True)
 
 #セッションの工程の進捗
@@ -287,28 +333,53 @@ def get_session_stage(db: Database, session_id: str, stage_id: str, role: str) -
 
 #工程の開始条件の確認
 def can_start_stage(db: Database, session_id: str, stage_id: str, role: str) -> bool:
-    for dependency in db["stage_dependencies"].rows_where("stage_id = ?", [stage_id]):
-        required_id = dependency["requires_stage_id"]
-        required_role = dependency["requires_role"] or db["stages"].get(required_id)["role"]
+    for flow in db["stage_flows"].rows_where("to_stage_id = ?", [stage_id]):
+        required_id = flow["from_stage_id"]
+        required_role = flow["from_role"] or db["stages"].get(required_id)["role"]
+        if flow["from_role"] and role != "common" and flow["from_role"] != role:
+            continue
         required = get_session_stage(db, session_id, required_id, required_role)
         if required is None or required["status"] != "done":
             return False
     return True
 
-#工程を開始する
+#待機工程を開始状態にする
+def refresh_ready_stages(db: Database, session_id: str):
+    for stage in list(db["session_stages"].rows_where("session_id = ? and status = 'waiting'", [session_id])):
+        if can_start_stage(db, session_id, stage["stage_id"], stage["role"]):
+            key = (session_id, stage["stage_id"], stage["role"])
+            db["session_stages"].update(key, {"status": "ready", "ready_at": now()})
+
+#工程の状態を確認する
+def is_stage_current(session_id: str, stage_id: str, role: str, output_path: Path) -> bool:
+    with open_db() as db:
+        stage = get_session_stage(db, session_id, stage_id, role)
+        if stage is None or stage["status"] != "done":
+            return False
+        return stage["version"] == db["stages"].get(stage_id)["version"] and output_path.exists()
+
+#各工程を開始する
 def start_stage(session_id: str, stage_id: str, role: str) -> bool:
     with open_db() as db:
         stage = get_session_stage(db, session_id, stage_id, role)
-        if stage is None or stage["status"] != "waiting":
+        if stage is None or stage["status"] == "processing":
             return False
         if not can_start_stage(db, session_id, stage_id, role):
             raise ValueError(db["stages"].get(stage_id)["label"] + "の開始条件を満たしていません")
         db["session_stages"].update((session_id, stage_id, role), {
-            "status": "processing", "started_at": now(), "finished_at": None, "actual_sec": None, "error": None,
+            "status": "processing", "version": db["stages"].get(stage_id)["version"],
+            "started_at": now(), "finished_at": None, "actual_sec": None, "error": None,
+            "clips_done": None, "clips_total": None,
         })
+        refresh_session(db, session_id)
 
     write_session_json(session_id)
     return True
+
+#クリップの進捗を記録する
+def update_clip_progress(session_id: str, stage_id: str, role: str, done: int, total: int):
+    with open_db() as db:
+        db["session_stages"].update((session_id, stage_id, role), {"clips_done": done, "clips_total": total})
 
 #工程を終える
 def finish_stage(session_id: str, stage_id: str, role: str, status: str, error: str | None = None):
@@ -322,6 +393,8 @@ def finish_stage(session_id: str, stage_id: str, role: str, status: str, error: 
         db["session_stages"].update(key, {
             "status": status, "finished_at": finished_at, "actual_sec": actual_sec, "error": error,
         })
+        refresh_ready_stages(db, session_id)
+        refresh_session(db, session_id)
 
     write_session_json(session_id)
 
@@ -329,11 +402,24 @@ def finish_stage(session_id: str, stage_id: str, role: str, status: str, error: 
 def find_ready_stages() -> list[dict]:
     with open_db() as db:
         ready = []
-        for stage in db["session_stages"].rows_where("status = 'waiting'"):
+        for stage in db["session_stages"].rows_where("status in ('waiting', 'ready')"):
             if can_start_stage(db, stage["session_id"], stage["stage_id"], stage["role"]):
                 stage["session_name"] = db["sessions"].get(stage["session_id"])["name"]
                 ready.append(stage)
         return ready
+
+#工程状態の確認
+def check_stage(session_id: str, stage_id: str, role: str) -> tuple[str | None, bool]:
+    with open_db() as db:
+        stage = get_session_stage(db, session_id, stage_id, role)
+        if stage is None:
+            return None, False
+        return stage["status"], can_start_stage(db, session_id, stage_id, role)
+
+#各部品の工程
+def list_stages(device: str) -> list[dict]:
+    with open_db() as db:
+        return list(db["stages"].rows_where("device = ?", [device], order_by = "sort_order"))
 
 #再起動などで処理中のまま止まった工程と動画を待機中に戻す
 def reset_interrupted_stages():
@@ -344,6 +430,7 @@ def reset_interrupted_stages():
         for video in list(db["videos"].rows_where("status = 'processing'")):
             db["videos"].update(video["id"], {"status": "waiting", "step": "待機中", "updated_at": now()})
         for session in list(db["sessions"].rows):
+            refresh_ready_stages(db, session["id"])
             refresh_session(db, session["id"])
 
 #セッション内の、区分の動画
@@ -355,6 +442,35 @@ def find_session_video(session_id: str, role: str) -> dict:
 def get_video(video_id: str) -> dict:
     with open_db() as db:
         return db["videos"].get(video_id)
+
+#ファイル名の作成
+def pair_key(name: str, role: str) -> str:
+    key = name.split(".")[0]
+    for word in ROLE_WORDS[role]:
+        key = re.sub(r"[_\-\s]*" + re.escape(word) + r"[_\-\s]*", "_", key, flags = re.IGNORECASE)
+    return key.strip("_").lower()
+
+#話し手と聞き手の動画を組にする
+def pair_videos(folders: dict[str, list[Path]]) -> tuple[list[dict[str, Path]], list[tuple[str, Path]]]:
+    keyed = {}
+    for role, paths in folders.items():
+        keyed[role] = {}
+        for path in paths:
+            key = pair_key(path.name, role)
+            if key in keyed[role]:
+                raise ValueError(ROLE_LABELS[role] + "のフォルダに、組の名前が同じ動画が複数あります: " + keyed[role][key].name + ", " + path.name)
+            keyed[role][key] = path
+
+    speakers = keyed.get("speaker", {})
+    listeners = keyed.get("listener", {})
+    pairs = [{"speaker": speakers[key], "listener": listeners[key]} for key in sorted(speakers.keys() & listeners.keys())]
+    unmatched = [
+        (role, path)
+        for role, videos in keyed.items()
+        for key, path in sorted(videos.items())
+        if key not in speakers or key not in listeners
+    ]
+    return pairs, unmatched
 
 #動画の組をセッションとして登録し、ハッシュ値を確認
 def register_session(sources: dict[str, Path], move: bool) -> dict:
@@ -409,16 +525,29 @@ def register_session(sources: dict[str, Path], move: bool) -> dict:
                 videos[role] = {"id": video_id, "original_name": path.name, "status": "waiting",
                                 "warnings": checked[role]["warnings"]}
 
+        refresh_ready_stages(db, session_id)
         refresh_session(db, session_id)
 
     write_session_json(session_id)
     return {"id": session_id, "name": session_name, "videos": videos}
 
-#動画の状態からセッションの状態を決める
+#セッションの状態決定
 def refresh_session(db: Database, session_id: str):
-    statuses = {video["status"] for video in session_videos(db, session_id)}
+    videos = session_videos(db, session_id)
+    stages = list(db["session_stages"].rows_where("session_id = ?", [session_id]))
+    statuses = {video["status"] for video in videos} | {stage["status"] for stage in stages}
+    if "ready" in statuses:
+        statuses.add("waiting")
     status = next((name for name in ["error", "processing", "waiting"] if name in statuses), "done")
-    db["sessions"].update(session_id, {"status": status, "updated_at": now()})
+    video_ids = {video["role"]: video["id"] for video in videos}
+    db["sessions"].update(session_id, {
+        "status": status,
+        "speaker_video_id": video_ids.get("speaker"),
+        "listener_video_id": video_ids.get("listener"),
+        "stages_done": sum(1 for stage in stages if stage["status"] == "done"),
+        "stages_total": len(stages),
+        "updated_at": now(),
+    })
 
 #動画の処理状態を記録する
 def update_video_status(video_id: str, status: str, step: str, error: str | None = None):
@@ -436,19 +565,61 @@ def record_settings(session_id: str, settings: dict):
 
     write_session_json(session_id)
 
+#セッション工程の一覧
+def session_stage_list(db: Database, session_id: str) -> list[dict]:
+    definitions = {stage["id"]: stage for stage in db["stages"].rows}
+    stages = []
+    for stage in db["session_stages"].rows_where("session_id = ?", [session_id]):
+        stage.pop("session_id")
+        stage["label"] = definitions[stage["stage_id"]]["label"]
+        stage["sort_order"] = definitions[stage["stage_id"]]["sort_order"]
+        stages.append(stage)
+    stages.sort(key = lambda stage: (definitions[stage["stage_id"]]["sort_order"], stage["role"]))
+    return stages
+
+#セッションの処理状態
+def get_session_status(session_id: str) -> dict | None:
+    with open_db() as db:
+        session = next(db["sessions"].rows_where("id = ?", [session_id]), None)
+        if session is None:
+            return None
+        videos = [
+            {"role": video["role"], "original_name": video["original_name"], "status": video["status"],
+             "step": video["step"], "error": video["error"], "warnings": json.loads(video["warnings"] or "[]"),
+             "updated_at": video["updated_at"]}
+            for video in session_videos(db, session_id)
+        ]
+        return {"id": session_id, "name": session["name"], "status": session["status"],
+                "videos": videos, "stages": session_stage_list(db, session_id)}
+
+#待機中のセッション
+def list_waiting_sessions() -> list[dict]:
+    with open_db() as db:
+        sessions = []
+        for session in db["sessions"].rows_where(order_by = "created_at"):
+            stages = [stage for stage in session_stage_list(db, session["id"]) if stage["status"] in ("waiting", "ready")]
+            if stages:
+                sessions.append({"id": session["id"], "name": session["name"], "status": session["status"], "stages": stages})
+        return sessions
+
+#セッションを一度削除する
+def reset_all():
+    with open_db() as db:
+        names = [session["name"] for session in db["sessions"].rows]
+        for table in ["processed_frames", "clips", "persons", "session_stages", "videos", "sessions"]:
+            db[table].delete_where()
+
+    for name in names:
+        shutil.rmtree(session_dir(name), ignore_errors = True)
+    shutil.rmtree(UPLOAD_TMP_DIR, ignore_errors = True)
+
 #JSONに書き出す
 def write_session_json(session_id: str):
     with open_db() as db:
         session = db["sessions"].get(session_id)
         videos = session_videos(db, session_id)
         persons = {video["id"]: list(db["persons"].rows_where("video_id = ?", [video["id"]])) for video in videos}
-        definitions = {stage["id"]: stage for stage in db["stages"].rows}
-        stages = []
-        for stage in db["session_stages"].rows_where("session_id = ?", [session_id]):
-            stage.pop("session_id")
-            stage["label"] = definitions[stage["stage_id"]]["label"]
-            stages.append(stage)
-        stages.sort(key = lambda stage: (definitions[stage["stage_id"]]["sort_order"], stage["role"]))
+        stages = session_stage_list(db, session_id)
 
     data = {
         "id": session["id"],
@@ -478,8 +649,6 @@ def write_session_json(session_id: str):
         "stages": stages,
     }
 
-    path = session_dir(session["name"]) / "session.json"
-    temp_path = path.with_suffix(".json.tmp")
-    with open(temp_path, "w", encoding = "utf-8") as file:
-        json.dump(data, file, ensure_ascii = False, indent = 2)
-    temp_path.replace(path)
+    with JSON_LOCK, write_output(session_dir(session["name"]) / "session.json") as temp_path:
+        with open(temp_path, "w", encoding = "utf-8") as file:
+            json.dump(data, file, ensure_ascii = False, indent = 2)

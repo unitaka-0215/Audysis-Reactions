@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import PhaseBadge from './PhaseBadge'
 import StageQueue from './StageQueue'
 import { ROLE_LABELS, STATUS_LABELS, WORKER_STOPPED_MESSAGE, clipsText, deviceQueue, formatSeconds } from './sessionState'
 import type { SessionState, SessionsResponse, StageState } from './sessionState'
@@ -27,14 +28,30 @@ function GpuPage() {
   const [workerAlive, setWorkerAlive] = useState(true)
   const [message, setMessage] = useState('')
   const [now, setNow] = useState(() => Date.now())
+  const gpuSessionIds = useRef(new Set<string>())
 
   useEffect(() => {
+    function moveWhenFinished(sessions: SessionState[]) {
+      const watched = gpuSessionIds.current
+      sessions
+        .filter((session) => session.running && session.phase === 1 && !session.halt_reason)
+        .forEach((session) => watched.add(session.id))
+      const finished = sessions.some(
+        (session) => watched.has(session.id) && !session.running && (session.phase >= 2 || session.halt_reason),
+      )
+      if (finished && !sessions.some((session) => session.running)) {
+        watched.clear()
+        window.location.hash = '#/results'
+      }
+    }
+
     async function load() {
       try {
         const response = await fetch('/api/sessions/all')
         if (!response.ok) throw new Error(`HTTP ${response.status}`)
         const body: SessionsResponse = await response.json()
         setSessions(body.sessions)
+        moveWhenFinished(body.sessions)
         setWorkerAlive(body.worker_alive)
         setNow(Date.now())
         setMessage('')
@@ -60,8 +77,10 @@ function GpuPage() {
           <div key={session.id} className="session">
             <h3>
               {session.name}
+              <PhaseBadge session={session} />
               {session.running && <span className="detail">処理待ち・処理中</span>}
             </h3>
+            {session.halt_reason && <p className="status error">{session.halt_reason}</p>}
             <table>
               <thead>
                 <tr>

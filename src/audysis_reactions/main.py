@@ -7,8 +7,9 @@ from pydantic import BaseModel
 from pathlib import Path
 from audysis_reactions.session import init_db, register_session, queue_session, get_session_status, list_session_ids
 from audysis_reactions.session import list_waiting_sessions, reset_all, has_active_sessions, pair_videos
-from audysis_reactions.session import worker_alive, reset_interrupted_stages
+from audysis_reactions.session import worker_alive, reset_interrupted_stages, requeue_session, set_excluded
 from audysis_reactions.session import UPLOAD_TMP_DIR, ROLE_LABELS, CPU_STAGES
+from audysis_reactions.checks import continue_session
 from audysis_reactions.gpu_tasks import GPU_TASKS
 
 app = FastAPI()
@@ -101,6 +102,25 @@ def read_all_sessions():
 @app.get("/api/stages/waiting")
 def read_waiting_stages():
     return {"sessions": list_waiting_sessions()}
+
+#保留セッションの操作
+SESSION_ACTIONS = {
+    "continue": continue_session,
+    "requeue": requeue_session,
+    "exclude": lambda session_id: set_excluded(session_id, True),
+    "include": lambda session_id: set_excluded(session_id, False),
+}
+
+@app.post("/api/sessions/{session_id}/{action}")
+def run_session_action(session_id: str, action: str):
+    handler = SESSION_ACTIONS.get(action)
+    if handler is None:
+        raise HTTPException(status_code = 404, detail = "操作が見つかりません")
+    try:
+        handler(session_id)
+    except ValueError as error:
+        raise HTTPException(status_code = 409, detail = str(error))
+    return {"done": True}
 
 #セッションの出力を削除する
 @app.post("/api/reset")

@@ -91,9 +91,17 @@ ADDED_COLUMNS = [
     ("stage_flows", "device", str, None),
     ("sessions", "queue_id", str, None),
     ("sessions", "cpu_done_id", str, None),
+    ("sessions", "phase", int, 0),
+    ("sessions", "halt_reason", str, None),
+    ("sessions", "checks", str, None),
+    ("sessions", "excluded", int, 0),
 ]
 
+CHECK_STEPS = ["cpu", "gpu", "overall"]
+
 CPU_STAGES = {"speaker_video", "listener_video", "features"}
+
+PHASE_LABELS = {0: "CPU処理前", 1: "CPU済み", 2: "GPU済み", 3: "確認待ち"}
 
 WORKER_ID = "main"
 HEARTBEAT_TIMEOUT_SEC = 15
@@ -135,6 +143,8 @@ def init_db():
             if column not in db[table].columns_dict:
                 db[table].add_column(column, kind, not_null_default = default)
         set_flow_devices(db)
+        for session in list(db["sessions"].rows_where("halt_reason is not null and status != 'hold'")):
+            db["sessions"].update(session["id"], {"status": "hold"})
 
 #処理する装置を記録する
 def set_flow_devices(db: Database):
@@ -145,7 +155,6 @@ def set_flow_devices(db: Database):
         device = before if before == after else before + "→" + after
         db["stage_flows"].update((flow["from_stage_id"], flow["to_stage_id"]), {"device": device})
 
-#セッション内の動画
 def session_videos(db: Database, session_id: str) -> list[dict]:
     return list(db["videos"].rows_where("session_id = ?", [session_id], order_by = "role desc"))
 
@@ -492,7 +501,76 @@ def reset_interrupted_stages(keys: list[tuple[str, str, str]] | None = None):
 #"処理待ち系処理"
 def queue_session(session_id: str):
     with open_db() as db:
-        db["sessions"].update(session_id, {"queue_id": uuid.uuid4().hex, "updated_at": now()})
+        db["sessions"].update(session_id, {
+            "queue_id": uuid.uuid4().hex, "phase": 0, "halt_reason": None, "checks": None, "updated_at": now(),
+        })
+        refresh_session(db, session_id)
+
+#セッション結果を記録
+def record_check(session_id: str, step: str, items: list[dict], phase: int | None, halt_reason: str | None):
+    with open_db() as db:
+        checks = json.loads(db["sessions"].get(session_id)["checks"] or "{}")
+        checks[step] = {"items": items, "checked_at": now()}
+        values = {"checks": json.dumps(checks, ensure_ascii = False), "updated_at": now()}
+        if phase is not None:
+            values["phase"] = phase
+        if halt_reason is not None:
+            values["halt_reason"] = halt_reason
+        db["sessions"].update(session_id, values)
+        refresh_session(db, session_id)
+
+    write_session_json(session_id)
+
+#操作する保留セッション
+def get_idle_session(db: Database, session_id: str) -> dict:
+    session = next(db["sessions"].rows_where("id = ?", [session_id]), None)
+    if session is None:
+        raise ValueError("セッションが見つかりません")
+    if session["queue_id"] is not None:
+        raise ValueError("処理待ち・処理中のセッションは操作できません")
+    return session
+
+#保留の状態を変更する
+def release_hold(session_id: str) -> int:
+    with locked_db() as db:
+        session = get_idle_session(db, session_id)
+        if session["excluded"]:
+            raise ValueError("除外したセッションは続行できません")
+        if not session["halt_reason"]:
+            raise ValueError("保留中のセッションではありません")
+
+        step = CHECK_STEPS[session["phase"]]
+        checks = json.loads(session["checks"] or "{}")
+        if step in checks:
+            checks[step]["continued_at"] = now()
+        phase = session["phase"] + 1
+        values = {"phase": phase, "halt_reason": None, "checks": json.dumps(checks, ensure_ascii = False), "updated_at": now()}
+        if phase == 1:
+            queue_id = uuid.uuid4().hex
+            values |= {"queue_id": queue_id, "cpu_done_id": queue_id}
+        db["sessions"].update(session_id, values)
+        refresh_session(db, session_id)
+
+    write_session_json(session_id)
+    return phase
+
+#再処理する
+def requeue_session(session_id: str):
+    with open_db() as db:
+        session = get_idle_session(db, session_id)
+        if session["excluded"]:
+            raise ValueError("除外したセッションは再処理できません")
+    queue_session(session_id)
+    write_session_json(session_id)
+
+#除外と取り消し  ""
+def set_excluded(session_id: str, excluded: bool):
+    with locked_db() as db:
+        get_idle_session(db, session_id)
+        db["sessions"].update(session_id, {"excluded": int(excluded), "updated_at": now()})
+        refresh_session(db, session_id)
+
+    write_session_json(session_id)
 
 #対象セッション一覧
 def list_queued_sessions() -> list[dict]:
@@ -504,7 +582,8 @@ def list_queued_sessions() -> list[dict]:
                 for video in session_videos(db, session["id"])
             }
             sessions.append({"id": session["id"], "name": session["name"], "queue_id": session["queue_id"],
-                             "cpu_done_id": session["cpu_done_id"], "videos": videos})
+                             "cpu_done_id": session["cpu_done_id"], "phase": session["phase"],
+                             "halt_reason": session["halt_reason"], "videos": videos})
         return sessions
 
 def finish_cpu_queue(session_id: str, queue_id: str):
@@ -667,6 +746,11 @@ def refresh_session(db: Database, session_id: str):
     if "ready" in statuses:
         statuses.add("waiting")
     status = next((name for name in ["error", "processing", "waiting"] if name in statuses), "done")
+    session = db["sessions"].get(session_id)
+    if session["excluded"]:
+        status = "excluded"
+    elif session["halt_reason"]:
+        status = "hold"
     video_ids = {video["role"]: video["id"] for video in videos}
     db["sessions"].update(session_id, {
         "status": status,
@@ -714,13 +798,17 @@ def get_session_status(session_id: str) -> dict | None:
         videos = [
             {"role": video["role"], "original_name": video["original_name"], "status": video["status"],
              "step": video["step"], "error": video["error"], "warnings": json.loads(video["warnings"] or "[]"),
-             "updated_at": video["updated_at"]}
+             "fps": video["fps"], "width": video["width"], "height": video["height"],
+             "duration_sec": video["duration_sec"], "updated_at": video["updated_at"]}
             for video in session_videos(db, session_id)
         ]
         queue_id = session["queue_id"]
         return {"id": session_id, "name": session["name"], "status": session["status"],
                 "running": queue_id is not None,
                 "cpu_running": queue_id is not None and session["cpu_done_id"] != queue_id,
+                "phase": session["phase"], "halt_reason": session["halt_reason"],
+                "excluded": bool(session["excluded"]),
+                "checks": json.loads(session["checks"] or "{}"),
                 "videos": videos, "stages": session_stage_list(db, session_id)}
 
 #セッションID
@@ -732,7 +820,7 @@ def list_session_ids() -> list[str]:
 def list_waiting_sessions() -> list[dict]:
     with open_db() as db:
         sessions = []
-        for session in db["sessions"].rows_where(order_by = "created_at"):
+        for session in db["sessions"].rows_where("status not in ('hold', 'excluded')", order_by = "created_at"):
             stages = [stage for stage in session_stage_list(db, session["id"]) if stage["status"] in ("waiting", "ready")]
             if stages:
                 sessions.append({"id": session["id"], "name": session["name"], "status": session["status"], "stages": stages})
@@ -761,6 +849,10 @@ def write_session_json(session_id: str):
         "id": session["id"],
         "name": session["name"],
         "status": session["status"],
+        "phase": session["phase"],
+        "halt_reason": session["halt_reason"],
+        "excluded": bool(session["excluded"]),
+        "checks": json.loads(session["checks"]) if session["checks"] else None,
         "created_at": session["created_at"],
         "updated_at": session["updated_at"],
         "settings": json.loads(session["settings"]) if session["settings"] else None,

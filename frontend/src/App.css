@@ -316,6 +316,102 @@
   }
 }
 
+#results,
+#hold {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+  padding: 32px;
+  border-top: 1px solid var(--border);
+
+  .group-title {
+    width: 100%;
+    margin: 8px 0 0;
+    text-align: left;
+    color: var(--text-h);
+  }
+
+  .video-names {
+    margin: 0;
+    padding-left: 20px;
+    font-size: 14px;
+    text-align: left;
+  }
+
+  td.check.ok {
+    color: #16a34a;
+  }
+  td.check.ng {
+    color: #e5484d;
+  }
+  td.check.pending {
+    color: #d97706;
+  }
+
+  .detail-cell {
+    font-size: 13px;
+    word-break: break-all;
+  }
+
+  /* 保留セッション操作 */
+  .hold-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+
+    button {
+      font: inherit;
+      font-size: 14px;
+      padding: 4px 14px;
+      border-radius: 6px;
+      border: 2px solid var(--accent-border);
+      color: var(--accent);
+      background: transparent;
+      cursor: pointer;
+
+      &.danger {
+        border-color: #e5484d;
+        color: #e5484d;
+      }
+
+      &:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
+      }
+
+      &:disabled {
+        opacity: 0.5;
+        cursor: not-allowed;
+      }
+    }
+  }
+}
+
+/* 除外時ラベル */
+.phase.excluded {
+  display: inline-block;
+  margin-left: 10px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 13px;
+  vertical-align: middle;
+  background: #e5e7eb;
+  color: #374151;
+}
+
+/* 停止のラベル */
+.phase.halted {
+  display: inline-block;
+  margin-left: 10px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 13px;
+  vertical-align: middle;
+  background: #fee2e2;
+  color: #b91c1c;
+}
+
 /* 各セッションの処理状態 */
 .session-progress {
   .status.warning {

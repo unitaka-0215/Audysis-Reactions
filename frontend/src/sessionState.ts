@@ -13,6 +13,10 @@ export type VideoState = {
   step: string
   error: string | null
   warnings: string[]
+  fps: number | null
+  width: number | null
+  height: number | null
+  duration_sec: number | null
   updated_at: string
 }
 
@@ -31,12 +35,32 @@ export type StageState = {
   clips_total: number | null
 }
 
+export type Phase = 0 | 1 | 2 | 3
+
+export type CheckStep = 'cpu' | 'gpu' | 'overall'
+
+export type CheckItem = {
+  label: string
+  status: 'ok' | 'ng' | 'pending'
+  detail: string
+}
+
+export type CheckResult = {
+  items: CheckItem[]
+  checked_at: string
+  continued_at?: string
+}
+
 export type SessionState = {
   id: string
   name: string
-  status: Status
+  status: Status | 'hold' | 'excluded'
   running: boolean
   cpu_running: boolean
+  phase: Phase
+  halt_reason: string | null
+  excluded: boolean
+  checks: Partial<Record<CheckStep, CheckResult>>
   videos: VideoState[]
   stages: StageState[]
 }
@@ -77,6 +101,18 @@ export const STATUS_LABELS: Record<Status, string> = {
 export const DEVICE_LABELS: Record<Device, string> = {
   cpu: 'CPU',
   gpu: 'GPU',
+}
+
+export const CHECK_LABELS: Record<CheckStep, string> = {
+  cpu: 'CPU処理の確認',
+  gpu: 'GPU処理の確認',
+  overall: '全体の結果の確認',
+}
+
+export const CHECK_STATUS_LABELS: Record<CheckItem['status'], string> = {
+  ok: '問題なし',
+  ng: '問題あり',
+  pending: '未完了',
 }
 
 export const WORKER_STOPPED_MESSAGE = 'ジョブ管理プロセスが動いていません。audysis-worker を起動してください'

@@ -3,16 +3,21 @@ import type { ChangeEvent } from 'react'
 import './App.css'
 import FolderProcess from './FolderProcess'
 import GpuPage from './GpuPage'
+import HoldPage from './HoldPage'
 import ResetData from './ResetData'
+import ResultsPage from './ResultsPage'
 import SessionProgress from './SessionProgress'
 import type { StartResult } from './SessionProgress'
 
 type UploadStatus = 'idle' | 'uploading' | 'done' | 'error'
 
-type Page = 'preprocess' | 'gpu'
+type Page = 'hold' | 'preprocess' | 'gpu' | 'results'
 
 function pageFromHash(): Page {
-  return window.location.hash === '#/gpu' ? 'gpu' : 'preprocess'
+  if (window.location.hash === '#/hold') return 'hold'
+  if (window.location.hash === '#/gpu') return 'gpu'
+  if (window.location.hash === '#/results') return 'results'
+  return 'preprocess'
 }
 
 type VideoInputProps = {
@@ -114,8 +119,10 @@ function App() {
   return (
     <>
       <nav className="page-nav">
-        <a href="#/" className={page === 'preprocess' ? 'active' : ''}>前処理</a>
+        <a href="#/hold" className={page === 'hold' ? 'active' : ''}>保留セッション</a>
+        <a href="#/"className={page === 'preprocess' ? 'active' : ''}>前処理</a>
         <a href="#/gpu" className={page === 'gpu' ? 'active' : ''}>GPU処理・結果の確認</a>
+        <a href="#/results" className={page === 'results' ? 'active' : ''}>処理結果全体の確認</a>
       </nav>
       <div hidden={page !== 'preprocess'}>
       <section id="upload">
@@ -151,7 +158,9 @@ function App() {
       <FolderProcess />
       <ResetData />
       </div>
+      {page === 'hold' && <HoldPage />}
       {page === 'gpu' && <GpuPage />}
+      {page === 'results' && <ResultsPage />}
     </>
   )
 }

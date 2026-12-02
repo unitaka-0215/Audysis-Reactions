@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import PhaseBadge from './PhaseBadge'
 import StageQueue from './StageQueue'
 import { ROLE_LABELS, WORKER_STOPPED_MESSAGE, deviceQueue } from './sessionState'
 import type { QueueGroup, Role, SessionState, SessionsResponse } from './sessionState'
@@ -88,8 +89,10 @@ function SessionProgress({ start, onRunningChange }: SessionProgressProps) {
         <div key={session.id} className="session">
           <h3>
             {session.name}
+            <PhaseBadge session={session} />
             {session.cpu_running && <span className="detail">処理中</span>}
           </h3>
+          {session.halt_reason && <p className="status error">{session.halt_reason}</p>}
           <table>
             <thead>
               <tr>

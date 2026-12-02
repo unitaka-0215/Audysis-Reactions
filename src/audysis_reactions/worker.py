@@ -5,6 +5,7 @@ import sys
 import threading
 import time
 import traceback
+from audysis_reactions.checks import advance_after_cpu, advance_after_gpu
 from audysis_reactions.gpu_tasks import GPU_TASKS
 from audysis_reactions.pipeline import preprocess_session
 from audysis_reactions.session import init_db, claim_worker, beat_worker, release_worker
@@ -35,6 +36,7 @@ def run_cpu_once() -> bool:
             preprocess_session(session)
         except Exception:
             traceback.print_exc()
+        advance_after_cpu(session["id"])
         finish_cpu_queue(session["id"], session["queue_id"])
     return bool(sessions)
 
@@ -54,7 +56,10 @@ def run_gpu_process(stage_id: str, targets: list[dict]):
 #処理待ちセッションの実行
 def run_gpu_once(attempted: dict[tuple[str, str, str], str]) -> bool:
     sessions = list_queued_sessions()
-    queue_ids = {session["id"]: session["queue_id"] for session in sessions}
+    queue_ids = {
+        session["id"]: session["queue_id"] for session in sessions
+        if session["phase"] >= 1 and session["halt_reason"] is None
+    }
 
     for stage in list_stages("gpu"):
         task = GPU_TASKS.get(stage["id"])
@@ -73,6 +78,8 @@ def run_gpu_once(attempted: dict[tuple[str, str, str], str]) -> bool:
 
     for session in sessions:
         if session["cpu_done_id"] == session["queue_id"]:
+            if session["id"] in queue_ids:
+                advance_after_gpu(session["id"])
             finish_queue(session["id"], session["queue_id"])
     return False
 

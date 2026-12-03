@@ -1,6 +1,7 @@
 import sys
 import math
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 import cv2
 import numpy as np
@@ -15,7 +16,7 @@ SPEED_FRAMES = 2
 HEAD_AXES = ["side", "up", "front", "pos"]
 
 #successがFalseのコマでも値を残す列
-KEEP_COLUMNS = ["frame", "timestamp_ms", "success"]
+KEEP_COLUMNS = ["frame", "timestamp_ms", "success", "source_frame", "source_timestamp_ms"]
 
 #顔の検出などに用いる閾値
 MIN_FACE_DETECTION_CONFIDENCE = 0.75
@@ -42,6 +43,10 @@ POINTS = {
     50: "cheek_right", 280: "cheek_left",
     234: "face_right_edge", 454: "face_left_edge",
 }
+
+#目の空き加減に用いる特徴点
+RIGHT_EYE_OPEN_POINTS = (33, 160, 158, 133, 153, 144)
+LEFT_EYE_OPEN_POINTS = (362, 385, 387, 263, 373, 380)
 
 #動画の情報を取得
 def get_video_info(path: str) -> dict:
@@ -194,18 +199,28 @@ def calc_speed(values: pd.Series, timestamps: pd.Series) -> pd.Series:
 
   return value_diff / time_diff
 
-#位置・角度の速度を列として追加する
+#正規化座標と速度列を作る
+def norm_speed_columns(names) -> dict[str, str]:
+
+  result = {}
+  for name in names:
+    for axis in ["x", "y", "z"]:
+      result[name + "_" + axis + "_norm"] = name + "_" + axis + "_speed"
+  return result
+
+#速度を求める列と速度の列名
+def speed_columns(points: dict = POINTS) -> dict[str, str]:
+
+  result = norm_speed_columns(points.values())
+  for col in ["pitch", "yaw", "roll", "origin_x", "origin_y", "depth"]:
+    result[col] = col + "_speed"
+  return result
+
+#特徴点の位置・速度を計算する
 def add_speeds(df: pd.DataFrame) -> pd.DataFrame:
 
-  target_columns = []
-  for name in POINTS.values():
-    target_columns += [name + "_x_norm", name + "_y_norm", name + "_z_norm"]
-  target_columns += ["pitch", "yaw", "roll"]
-  target_columns += ["origin_x", "origin_y", "depth"]
-
   speeds = {}
-  for col in target_columns:
-    speed_name = col.replace("_norm", "") + "_speed"
+  for col, speed_name in speed_columns().items():
     speeds[speed_name] = calc_speed(df[col], df["timestamp_ms"])
 
   return pd.concat([df, pd.DataFrame(speeds)], axis = 1)
@@ -223,6 +238,11 @@ def extract_timeseries(path:str) -> pd.DataFrame:
   rows = []
   face_height_depth_values = []
 
+  #基準値を最頻値から求める
+  def scale_by_all_frames(value: float) -> float:
+    face_height_depth_values.append(value)
+    return calc_mode(face_height_depth_values)
+
   with create_landmarker() as landmarker:
     while True:
       ret, frame = cap.read()
@@ -230,73 +250,11 @@ def extract_timeseries(path:str) -> pd.DataFrame:
         break
 
       timestamp = int((frame_index - 1) * 1000 / fps)
-      short_side = min(frame.shape[:2])
       landmarks, matrix = detect_face(frame, landmarker, timestamp)
       row = {"frame": frame_index, "timestamp_ms": timestamp, "success": landmarks is not None}
 
-      #動画の幅と高さ(ピクセル)
       video_height, video_width = frame.shape[:2]
-      row["video_width"] = video_width
-      row["video_height"] = video_height
-
-      for index, name in POINTS.items(): 
-        if landmarks is None:
-          row[name + "_x"] = None
-          row[name + "_y"] = None
-          row[name + "_z"] = None
-        else:
-          row[name + "_x"] = landmarks[index]["x"]
-          row[name + "_y"] = landmarks[index]["y"]
-          row[name + "_z"] = landmarks[index]["z"]
-
-      #変換行列で各列のx,y,zを取得する
-      for col_index, axis in enumerate(HEAD_AXES):
-        for row_index, xyz in enumerate(["x", "y", "z"]):
-          col_name = "head_" + axis + "_" + xyz
-          if matrix is None:
-            row[col_name] = None
-          else:
-            row[col_name] = matrix[row_index][col_index]
-
-      if matrix is None:
-        row["pitch"] = None
-        row["yaw"] = None
-        row["roll"] = None
-      else:
-        angles = calc_head_angles(matrix)
-        row["pitch"] = angles["pitch"]
-        row["yaw"] = angles["yaw"]
-        row["roll"] = angles["roll"]
-
-      #顔が検出できなかったコマを空にする
-      if landmarks is None or matrix is None:
-        row["depth"] = None
-        for name in POINTS.values():
-          row[name + "_x_norm"] = None
-          row[name + "_y_norm"] = None
-          row[name + "_z_norm"] = None
-        row["origin_x"] = None
-        row["origin_y"] = None
-      else:
-
-        #各値の正規化を行う
-        depth = abs(matrix[2][3]) * short_side / video_height
-        row["depth"] = depth
-
-        origin = calc_eye_origin(landmarks)
-        eye_distance = calc_eye_distance(landmarks)
-
-        face_height = landmarks[152]["pixel_y"] - landmarks[10]["pixel_y"]#あご-額で
-        face_height_depth_values.append(face_height * depth)
-        y_scale = calc_mode(face_height_depth_values) / depth
-
-        for index, name in POINTS.items():
-          row[name + "_x_norm"] = (landmarks[index]["pixel_x"] - origin["x"]) / eye_distance
-          row[name + "_y_norm"] = (landmarks[index]["pixel_y"] - origin["y"]) / y_scale
-          row[name + "_z_norm"] = (landmarks[index]["pixel_z"] - origin["z"]) / eye_distance
-
-        row["origin_x"] = origin["x"] / short_side
-        row["origin_y"] = origin["y"] / short_side
+      row |= frame_features(landmarks, matrix, video_width, video_height, scale_by_all_frames)
 
       frame_index += 1
       rows.append(row)
@@ -306,13 +264,119 @@ def extract_timeseries(path:str) -> pd.DataFrame:
   return add_speeds(df)
 
 
+#各コマの特徴量を計算する。
+def frame_features(landmarks, matrix, video_width: int, video_height: int, face_scale: Callable[[float], float],
+                   points: dict = POINTS) -> dict:
+
+  short_side = min(video_width, video_height)
+  row = {"video_width": video_width, "video_height": video_height}
+
+  for index, name in points.items():
+    if landmarks is None:
+      row[name + "_x"] = None
+      row[name + "_y"] = None
+      row[name + "_z"] = None
+    else:
+      row[name + "_x"] = landmarks[index]["x"]
+      row[name + "_y"] = landmarks[index]["y"]
+      row[name + "_z"] = landmarks[index]["z"]
+
+  for col_index, axis in enumerate(HEAD_AXES):
+    for row_index, xyz in enumerate(["x", "y", "z"]):
+      col_name = "head_" + axis + "_" + xyz
+      if matrix is None:
+        row[col_name] = None
+      else:
+        row[col_name] = matrix[row_index][col_index]
+
+  if matrix is None:
+    row["pitch"] = None
+    row["yaw"] = None
+    row["roll"] = None
+  else:
+    angles = calc_head_angles(matrix)
+    row["pitch"] = angles["pitch"]
+    row["yaw"] = angles["yaw"]
+    row["roll"] = angles["roll"]
+
+  if landmarks is None or matrix is None:
+    row["depth"] = None
+    for name in points.values():
+      row[name + "_x_norm"] = None
+      row[name + "_y_norm"] = None
+      row[name + "_z_norm"] = None
+    row["origin_x"] = None
+    row["origin_y"] = None
+    return row
+
+  #各値の正規化を行う
+  depth = abs(matrix[2][3]) * short_side / video_height
+  row["depth"] = depth
+
+  origin = calc_eye_origin(landmarks)
+  eye_distance = calc_eye_distance(landmarks)
+
+  face_height = landmarks[152]["pixel_y"] - landmarks[10]["pixel_y"]#あご-額で
+  y_scale = face_scale(face_height * depth) / depth
+
+  for index, name in points.items():
+    row[name + "_x_norm"] = (landmarks[index]["pixel_x"] - origin["x"]) / eye_distance
+    row[name + "_y_norm"] = (landmarks[index]["pixel_y"] - origin["y"]) / y_scale
+    row[name + "_z_norm"] = (landmarks[index]["pixel_z"] - origin["z"]) / eye_distance
+
+  row["origin_x"] = origin["x"] / short_side
+  row["origin_y"] = origin["y"] / short_side
+  return row
+
+
+def pixel_xy(landmarks: list[dict], index: int) -> np.ndarray:
+  return np.array([landmarks[index]["pixel_x"], landmarks[index]["pixel_y"]])
+
+#目の空き加減を計算する
+def calc_eye_open(landmarks: list[dict], indexes: tuple) -> float:
+
+  p1, p2, p3, p4, p5, p6 = [pixel_xy(landmarks, index) for index in indexes]
+  return (np.linalg.norm(p2 - p6) + np.linalg.norm(p3 - p5)) / (2 * np.linalg.norm(p1 - p4))
+
+#視線を計算する
+def calc_gaze(landmarks: list[dict], iris: int, outer: int, inner: int) -> tuple[float, float]:
+
+  outer_point = pixel_xy(landmarks, outer)
+  iris_vector = pixel_xy(landmarks, iris) - outer_point
+  eye_vector = pixel_xy(landmarks, inner) - outer_point
+  eye_length = np.dot(eye_vector, eye_vector)
+
+  sign = 1 if eye_vector[0] >= 0 else -1
+  normal = sign * np.array([-eye_vector[1], eye_vector[0]])
+
+  horizontal = float(np.dot(iris_vector, eye_vector) / eye_length)
+  vertical = float(np.dot(iris_vector, normal) / eye_length)
+  return horizontal, vertical
+
+#まばたき・視線の特徴量
+def calc_eye_features(landmarks) -> dict:
+
+  columns = ["eye_right_open", "eye_left_open", "gaze_right_h", "gaze_right_v", "gaze_left_h", "gaze_left_v"]
+  if landmarks is None:
+    return dict.fromkeys(columns)
+
+  right_h, right_v = calc_gaze(landmarks, 468, 33, 133)
+  left_h, left_v = calc_gaze(landmarks, 473, 263, 362)
+  return {
+    "eye_right_open": calc_eye_open(landmarks, RIGHT_EYE_OPEN_POINTS),
+    "eye_left_open": calc_eye_open(landmarks, LEFT_EYE_OPEN_POINTS),
+    "gaze_right_h": right_h, "gaze_right_v": right_v,
+    "gaze_left_h": left_h, "gaze_left_v": left_v,
+  }
+
+
 #successがFalseのコマを空欄にする
-def blank_failed_frames(df: pd.DataFrame) -> pd.DataFrame:
+def blank_failed_frames(df: pd.DataFrame, keep_columns: list[str] = []) -> pd.DataFrame:
 
   df = df.copy()
   failed = df["success"] == False
 
-  blank_columns = [col for col in df.columns if col not in KEEP_COLUMNS + ["blank_reason"]]
+  blank_columns = [col for col in df.columns if col not in KEEP_COLUMNS + keep_columns + ["blank_reason"]]
   df[blank_columns] = df[blank_columns].astype(object).mask(failed, None)
 
   #空欄にした理由
@@ -327,10 +391,10 @@ def normalize_output_path(video_name: str, output_dir: Path) -> Path:
   return output_dir / (Path(video_name).stem + "-normalize.csv")
 
 #「動画名-normalize.csv」で保存する
-def save_normalize_csv(df: pd.DataFrame, video_name: str, output_dir: Path) -> Path:
+def save_normalize_csv(df: pd.DataFrame, video_name: str, output_dir: Path, keep_columns: list[str] = []) -> Path:
 
   output_path = normalize_output_path(video_name, output_dir)
-  df = blank_failed_frames(df)
+  df = blank_failed_frames(df, keep_columns)
   with write_output(output_path) as temp_path:
     df.to_csv(temp_path, index = False)
 

@@ -9,6 +9,7 @@ authors = [
 requires-python = ">=3.13"
 dependencies = [
     "fastapi[standard]>=0.143.0",
+    "faster-whisper>=1.2.1",
     "gunicorn>=26.2.0",
     "mediapipe>=1.1.0",
     "numpy>=2.5.3",

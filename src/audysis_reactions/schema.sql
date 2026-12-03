@@ -119,7 +119,7 @@ INSERT INTO stages (id, label, role, device, version, output_folder, sort_order)
     ('validate', '動画の検証', 'each', 'cpu', 1, 'input', 1),
     ('speaker_video', '話し手30Hz逐次解析', 'speaker', 'cpu', 2, 'video', 2),
     ('speaker_audio', '音声抽出', 'speaker', 'cpu', 1, 'audio', 3),
-    ('transcript', '文字起こし', 'speaker', 'gpu', 1, 'transcript', 4),
+    ('transcript', '文字起こし', 'speaker', 'cpu', 1, 'transcript', 4),
     ('listener_video', '聞き手30fps変換', 'listener', 'cpu', 1, 'features', 5),
     ('features', 'MediaPipe解析', 'listener', 'cpu', 1, 'features', 6),
     ('gaze', '視線推定', 'listener', 'gpu', 1, 'gaze', 7),

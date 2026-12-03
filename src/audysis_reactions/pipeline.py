@@ -2,8 +2,10 @@ import subprocess
 import traceback
 from importlib.metadata import version
 from pathlib import Path
-from audysis_reactions import video, speaker_stream, body, quality
+from audysis_reactions import video, speaker_stream, speaker_audio, transcript, body, quality
 from audysis_reactions.speaker_stream import process_speaker_video
+from audysis_reactions.speaker_audio import process_speaker_audio, voice_output_path
+from audysis_reactions.transcript import process_transcript, transcript_output_path
 from audysis_reactions.video import convert_30fps, extract_timeseries, save_normalize_csv
 from audysis_reactions.video import fps_output_path, normalize_output_path
 from audysis_reactions.session import update_video_status, record_settings, session_dir, now
@@ -67,6 +69,33 @@ def get_settings() -> dict:
                 "measure_width": quality.QUALITY_WIDTH,
             },
         },
+        "speaker_audio": {
+            "sample_rate": speaker_audio.AUDIO_SAMPLE_RATE,
+            "vad": {
+                "model_path": speaker_audio.VAD_MODEL_PATH,
+                "window": speaker_audio.VAD_WINDOW,
+                "threshold": speaker_audio.VAD_THRESHOLD,
+                "neg_threshold": speaker_audio.VAD_NEG_THRESHOLD,
+                "min_speech_ms": speaker_audio.MIN_SPEECH_MS,
+                "min_silence_ms": speaker_audio.MIN_SILENCE_MS,
+                "speech_pad_ms": speaker_audio.SPEECH_PAD_MS,
+            },
+            "rms_window_ms": speaker_audio.RMS_WINDOW_MS,
+            "pitch": {
+                "method": "parselmouth to_pitch_ac",
+                "floor_hz": speaker_audio.PITCH_FLOOR_HZ,
+                "ceiling_hz": speaker_audio.PITCH_CEILING_HZ,
+            },
+        },
+        "transcript": {
+            "faster_whisper": version("faster-whisper"),
+            "model": transcript.WHISPER_MODEL,
+            "device": transcript.WHISPER_DEVICE,
+            "compute_type": transcript.WHISPER_COMPUTE_TYPE,
+            "language": transcript.WHISPER_LANGUAGE,
+            "beam_size": transcript.WHISPER_BEAM_SIZE,
+            "clips": "speaker_audioの発話区間",
+        },
     }
 
 #動画の入出力先
@@ -82,7 +111,17 @@ def is_video_current(session_id: str, session_name: str, role: str, video_name: 
         return False
     if role == "listener":
         return is_stage_current(session_id, "features", role, csv_path)
-    return csv_path.exists()
+    return (csv_path.exists()
+            and is_stage_current(session_id, "speaker_audio", role, audio_path(session_name, video_name))
+            and is_stage_current(session_id, "transcript", role, text_path(session_name, video_name)))
+
+#各種保存先
+def audio_path(session_name: str, video_name: str) -> Path:
+    return voice_output_path(video_name, session_dir(session_name) / "speaker" / "audio")
+
+def text_path(session_name: str, video_name: str) -> Path:
+    return transcript_output_path(video_name, session_dir(session_name) / "speaker" / "transcript")
+
 
 #動画の前処理
 def process_video(session_id: str, session_name: str, role: str, video: dict):
@@ -93,7 +132,17 @@ def process_video(session_id: str, session_name: str, role: str, video: dict):
     if role == "speaker":
         update_video_status(video_id, "processing", "30Hzで逐次解析中")
         task = lambda: process_speaker_video(input_path, video_name, output_dir, fps_path)
-        run_stage(session_id, "speaker_video", role, task, fps_path, force = not csv_path.exists())
+        analyzed = run_stage(session_id, "speaker_video", role, task, fps_path, force = not csv_path.exists())
+
+        update_video_status(video_id, "processing", "音声を解析中")
+        voice_path = audio_path(session_name, video_name)
+        task = lambda: process_speaker_audio(input_path, video_name, csv_path, voice_path.parent)
+        voiced = run_stage(session_id, "speaker_audio", role, task, voice_path, force = analyzed)
+
+        update_video_status(video_id, "processing", "文字起こし中")
+        transcript_path = text_path(session_name, video_name)
+        task = lambda: process_transcript(video_name, voice_path.parent, transcript_path.parent)
+        run_stage(session_id, "transcript", role, task, transcript_path, force = voiced)
         update_video_status(video_id, "done", "完了")
         return
 

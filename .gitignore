@@ -3,6 +3,7 @@ data/
 docs/
 
 #自動で作られるファイル
+models/whisper/
 __pycache__/
 *.pyc
 .DS_Store

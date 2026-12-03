@@ -14,7 +14,6 @@ class GpuTask(NamedTuple):
 
 #工程ごとの処理
 GPU_TASKS: dict[str, GpuTask | None] = {
-    "transcript": None,
     "gaze": None,
     "background": None,
     "actions": None,

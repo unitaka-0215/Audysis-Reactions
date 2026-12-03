@@ -99,7 +99,7 @@ ADDED_COLUMNS = [
 
 CHECK_STEPS = ["cpu", "gpu", "overall"]
 
-CPU_STAGES = {"speaker_video", "listener_video", "features"}
+CPU_STAGES = {"speaker_video", "speaker_audio", "transcript", "listener_video", "features"}
 
 PHASE_LABELS = {0: "CPU処理前", 1: "CPU済み", 2: "GPU済み", 3: "確認待ち"}
 
@@ -143,6 +143,7 @@ def init_db():
             if column not in db[table].columns_dict:
                 db[table].add_column(column, kind, not_null_default = default)
         set_flow_devices(db)
+        sync_stage_devices(db)
         for session in list(db["sessions"].rows_where("halt_reason is not null and status != 'hold'")):
             db["sessions"].update(session["id"], {"status": "hold"})
 
@@ -154,6 +155,14 @@ def set_flow_devices(db: Database):
         after = devices[flow["to_stage_id"]]
         device = before if before == after else before + "→" + after
         db["stage_flows"].update((flow["from_stage_id"], flow["to_stage_id"]), {"device": device})
+
+#音声処理をセッションに反映する
+def sync_stage_devices(db: Database):
+    devices = {stage["id"]: stage["device"] for stage in db["stages"].rows}
+    for stage in list(db["session_stages"].rows):
+        device = devices[stage["stage_id"]]
+        if stage["device"] != device:
+            db["session_stages"].update((stage["session_id"], stage["stage_id"], stage["role"]), {"device": device})
 
 def session_videos(db: Database, session_id: str) -> list[dict]:
     return list(db["videos"].rows_where("session_id = ?", [session_id], order_by = "role desc"))

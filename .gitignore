@@ -4,6 +4,8 @@ docs/
 
 #自動で作られるファイル
 models/whisper/
+models/l2cs/
+models/bisenet/
 __pycache__/
 *.pyc
 .DS_Store

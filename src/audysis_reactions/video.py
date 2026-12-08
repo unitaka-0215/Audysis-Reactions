@@ -26,6 +26,8 @@ MIN_TRACKING_CONFIDENCE = 0.75
 POINTS = {
     #頭(全体)の特徴点
     1: "nose", 10: "forehead", 152: "chin", 168: "nose_bridge",
+    #小鼻
+    129: "nose_wing_right", 358: "nose_wing_left",
     #口
     61: "mouth_right", 291: "mouth_left",
     13: "lip_upper_inner", 14: "lip_lower_inner",
@@ -217,16 +219,18 @@ def speed_columns(points: dict = POINTS) -> dict[str, str]:
   return result
 
 #特徴点の位置・速度を計算する
-def add_speeds(df: pd.DataFrame) -> pd.DataFrame:
+def add_speeds(df: pd.DataFrame, columns: dict[str, str] | None = None) -> pd.DataFrame:
 
   speeds = {}
-  for col, speed_name in speed_columns().items():
+  for col, speed_name in (columns or speed_columns()).items():
     speeds[speed_name] = calc_speed(df[col], df["timestamp_ms"])
 
   return pd.concat([df, pd.DataFrame(speeds)], axis = 1)
 
 #各フレームに分け、CSV出力をする
 def extract_timeseries(path:str) -> pd.DataFrame:
+  from audysis_reactions.body import create_pose_landmarker, create_hand_landmarker, detect_body, body_features
+  from audysis_reactions.body import BODY_SPEED_COLUMNS
 
   cap = cv2.VideoCapture(path)
   if cap.isOpened() == False:
@@ -243,7 +247,8 @@ def extract_timeseries(path:str) -> pd.DataFrame:
     face_height_depth_values.append(value)
     return calc_mode(face_height_depth_values)
 
-  with create_landmarker() as landmarker:
+  with create_landmarker() as landmarker, create_pose_landmarker() as pose_landmarker, \
+      create_hand_landmarker() as hand_landmarker:
     while True:
       ret, frame = cap.read()
       if not ret:
@@ -255,13 +260,17 @@ def extract_timeseries(path:str) -> pd.DataFrame:
 
       video_height, video_width = frame.shape[:2]
       row |= frame_features(landmarks, matrix, video_width, video_height, scale_by_all_frames)
+      row |= calc_eye_features(landmarks)
+
+      pose, hands = detect_body(frame, pose_landmarker, hand_landmarker, timestamp)
+      row |= body_features(pose, hands, min(video_width, video_height))
 
       frame_index += 1
       rows.append(row)
 
   cap.release()
   df = pd.DataFrame(rows)
-  return add_speeds(df)
+  return add_speeds(df, speed_columns() | BODY_SPEED_COLUMNS)
 
 
 #各コマの特徴量を計算する。

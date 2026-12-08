@@ -53,7 +53,8 @@ ESTIMATE_RATES = {
     "speaker_audio": ("speaker", "duration", 0.01),
     "transcript": ("speaker", "duration", 0.5),
     "listener_video": ("listener", "frame", 0.005),
-    "features": ("listener", "frame_30fps", 0.03),
+    "features": ("listener", "frame_30fps", 0.05),
+    "gaze": ("listener", "frame_30fps", 0.025),
 }
 
 #テーブルに保存する動画情報列

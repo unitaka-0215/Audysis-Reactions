@@ -1,15 +1,20 @@
 import math
 import subprocess
+import time
 from collections import Counter, deque
 from pathlib import Path
 import cv2
 import pandas as pd
 from audysis_reactions.output import write_output
 from audysis_reactions.video import create_landmarker, detect_face, frame_features, calc_mode, speed_columns
-from audysis_reactions.video import calc_eye_features, save_normalize_csv, SPEED_FRAMES, POINTS
+from audysis_reactions.video import calc_eye_features, save_normalize_csv, SPEED_FRAMES, POINTS, calc_head_angles
 from audysis_reactions.body import create_pose_landmarker, create_hand_landmarker, detect_body, body_features
-from audysis_reactions.body import BODY_SPEED_COLUMNS, BODY_COLUMNS
+from audysis_reactions.body import BODY_SPEED_COLUMNS, BODY_COLUMNS, POSE_POINTS
 from audysis_reactions.quality import FrameQuality, QUALITY_COLUMNS
+from audysis_reactions.face_parsing import create_face_parser, parse_face
+from audysis_reactions.face_parts import OcclusionTracker, landmark_points, hand_arrays, occluded_columns, mask_occluded
+from audysis_reactions.face_parts import is_frontal
+from audysis_reactions.gaze import IrisGaze
 
 SAMPLE_HZ = 30
 
@@ -23,24 +28,84 @@ SPEAKER_POINTS = POINTS | {
 }
 
 SPEAKER_SPEED_COLUMNS = speed_columns(SPEAKER_POINTS) | BODY_SPEED_COLUMNS
+SPEAKER_MASK_COLUMNS = occluded_columns(
+    SPEAKER_POINTS.values(),
+    list(frame_features(None, None, 1, 1, lambda value: value, SPEAKER_POINTS)) + list(calc_eye_features(None)),
+)
 
 CALIBRATION_SEC = 5.0
 
 #OneEuroFilterの設定
-ONE_EURO_MIN_CUTOFF = 1.0
-ONE_EURO_BETA = 0.5
 ONE_EURO_D_CUTOFF = 1.0
 
-UNSMOOTHED_COLUMNS = {"video_width", "video_height", "eye_right_open", "eye_left_open"}
+#各列のスムージング設定
+ONE_EURO_PARAMS = {
+    "head_angle": (1.5, 0.15),
+    "head_matrix": (1.5, 10.0),
+    "head_position": (1.5, 30.0),
+    "depth": (1.0, 0.6),
+    "face_point": (1.5, 30.0),
+    "face_norm": (1.5, 30.0),
+    "face_z_point": (1.5, 70.0),
+    "face_z_norm": (1.5, 15.0),
+    "iris_ratio": (1.0, 8.0),
+    "gaze_angle": (1.5, 0.05),
+    "body_point": (0.5, 3.0),
+    "body_norm": (0.5, 2.0),
+    "body_z_point": (0.3, 0.3),
+    "body_z_norm": (0.3, 0.2),
+    "visibility": (1.0, 7.0),
+    "hand_point": (1.0, 3.5),
+    "hand_norm": (1.0, 1.6),
+    "hand_z_point": (0.5, 2.7),
+    "hand_z_norm": (0.5, 1.8),
+    "listener_gaze_angle": (1.5, 0.05),
+}
+POSE_NAMES = tuple(POSE_POINTS.values())
 
+UNSMOOTHED_COLUMNS = {"video_width", "video_height", "eye_right_open", "eye_left_open", "gaze_eyes"}
+
+PARSER_DEVICE = "cuda"
+
+TIMING_STEPS = ["face", "body", "quality", "occlusion", "features", "gaze", "total"]
+TIMING_COLUMNS = ["time_" + step + "_ms" for step in TIMING_STEPS]
+
+
+#前回の計測からの経過記録
+def lap(timing: dict, step: str, mark: float) -> float:
+    now = time.perf_counter()
+    timing["time_" + step + "_ms"] = round((now - mark) * 1000, 3)
+    return now
 
 def smoothing_factor(dt: float, cutoff: float) -> float:
     tau = 1 / (2 * math.pi * cutoff)
     return 1 / (1 + tau / dt)
 
+#各列のスムージンググループを返す
+def smoothing_group(col: str) -> str:
+    if col in ("pitch", "yaw", "roll"):
+        return "head_angle"
+    if col in ("gaze_yaw", "gaze_pitch"):
+        return "gaze_angle"
+    if col.startswith("head_"):
+        return "head_matrix"
+    if col in ("origin_x", "origin_y"):
+        return "head_position"
+    if col == "depth":
+        return "depth"
+    if col.startswith("gaze_"):
+        return "iris_ratio"
+    if col.endswith("_visibility"):
+        return "visibility"
+    part = "hand" if col.startswith("hand_") else "body" if col.startswith(POSE_NAMES) else "face"
+    axis = "_z" if col.endswith(("_z", "_z_norm")) else ""
+    return part + axis + ("_norm" if col.endswith("_norm") else "_point")
+
 #過去コマでスムージングする
 class OneEuroFilter:
-    def __init__(self):
+    def __init__(self, min_cutoff: float, beta: float):
+        self.min_cutoff = min_cutoff
+        self.beta = beta
         self.prev: tuple[float, float, float] | None = None
 
     def __call__(self, value: float, t_sec: float) -> float:
@@ -54,7 +119,7 @@ class OneEuroFilter:
 
         a_d = smoothing_factor(dt, ONE_EURO_D_CUTOFF)
         dx = a_d * (value - prev_x) / dt + (1 - a_d) * prev_dx
-        a = smoothing_factor(dt, ONE_EURO_MIN_CUTOFF + ONE_EURO_BETA * abs(dx))
+        a = smoothing_factor(dt, self.min_cutoff + self.beta * abs(dx))
         x = a * value + (1 - a) * prev_x
         self.prev = (t_sec, x, dx)
         return x
@@ -74,15 +139,17 @@ class CalibratedScale:
 
 #30Hzでフレームを取得
 class SpeakerStream:
-    def __init__(self, landmarker, pose_landmarker, hand_landmarker):
+    def __init__(self, landmarker, pose_landmarker, hand_landmarker, parser):
         self.landmarker = landmarker
         self.pose_landmarker = pose_landmarker
         self.hand_landmarker = hand_landmarker
+        self.occlusion = OcclusionTracker(lambda frame, matrix: parse_face(parser, frame, matrix))
+        self.iris_gaze = IrisGaze()
         self.origin_ms: float | None = None
         self.tick = 0
         self.received = 0
         self.latest: tuple[int, float, object] | None = None
-        self.detected: tuple[int, list | None, object, list | None, dict, dict] | None = None
+        self.detected: tuple[int, list | None, object, list | None, dict, dict, dict] | None = None
         self.quality = FrameQuality()
         self.scale = CalibratedScale()
         self.filters: dict[str, OneEuroFilter] = {}
@@ -112,29 +179,48 @@ class SpeakerStream:
 
     #現在フレームを解析する
     def sample(self) -> dict:
+        started = time.perf_counter()
+        timing = dict.fromkeys(TIMING_COLUMNS)
         index, source_ms, frame = self.latest
         elapsed_ms = self.tick * 1000 / SAMPLE_HZ
 
-        if self.detected is None or self.detected[0] != index:
+        fresh = self.detected is None or self.detected[0] != index
+        mark = started
+        if fresh:
             timestamp = round(self.tick_ms())
             landmarks, matrix = detect_face(frame, self.landmarker, timestamp)
+            mark = lap(timing, "face", mark)
             pose, hands = detect_body(frame, self.pose_landmarker, self.hand_landmarker, timestamp)
+            mark = lap(timing, "body", mark)
             quality = self.quality.measure(frame, landmarks, matrix)
-            self.detected = (index, landmarks, matrix, pose, hands, quality)
-        _, landmarks, matrix, pose, hands, quality = self.detected
+            mark = lap(timing, "quality", mark)
+            points = landmark_points(landmarks, SPEAKER_POINTS)
+            angles = calc_head_angles(matrix) if matrix is not None else {}
+            frontal = is_frontal(angles.get("yaw"), angles.get("pitch"))
+            occlusion = self.occlusion.measure(frame, points, hand_arrays(hands), elapsed_ms / 1000, frontal)
+            mark = lap(timing, "occlusion", mark)
+            self.detected = (index, landmarks, matrix, pose, hands, quality, occlusion)
+        _, landmarks, matrix, pose, hands, quality, occlusion = self.detected
 
         height, width = frame.shape[:2]
         self.scale.calibrating = elapsed_ms < CALIBRATION_SEC * 1000
         features = frame_features(landmarks, matrix, width, height, self.scale, SPEAKER_POINTS)
         features |= calc_eye_features(landmarks)
+        features = mask_occluded(features, SPEAKER_MASK_COLUMNS, occlusion)
         features |= body_features(pose, hands, min(width, height))
         features = self.smooth(features, elapsed_ms / 1000)
+        mark = lap(timing, "features", mark)
+        features |= self.smooth(self.iris_gaze(features, landmarks, fresh), elapsed_ms / 1000)
+        mark = lap(timing, "gaze", mark)
 
         row = {"frame": self.tick + 1, "timestamp_ms": round(elapsed_ms, 3), "success": landmarks is not None,
                "source_frame": index, "source_timestamp_ms": round(source_ms, 3)}
         row |= features
         row |= self.speeds(row)
+        row |= occlusion
         row |= quality
+        lap(timing, "total", started)
+        row |= timing
 
         self.history.append(row)
         self.tick += 1
@@ -150,7 +236,9 @@ class SpeakerStream:
             elif col in UNSMOOTHED_COLUMNS:
                 result[col] = value
             else:
-                result[col] = self.filters.setdefault(col, OneEuroFilter())(value, t_sec)
+                if col not in self.filters:
+                    self.filters[col] = OneEuroFilter(*ONE_EURO_PARAMS[smoothing_group(col)])
+                result[col] = self.filters[col](value, t_sec)
         return result
 
     def speeds(self, row: dict) -> dict:
@@ -170,9 +258,10 @@ def analyze_speaker(path: Path) -> pd.DataFrame:
         raise ValueError("動画を開けませんでした。パスを確認してください。")
 
     rows = []
+    parser = create_face_parser(PARSER_DEVICE)
     with create_landmarker() as landmarker, create_pose_landmarker() as pose_landmarker, \
             create_hand_landmarker() as hand_landmarker:
-        stream = SpeakerStream(landmarker, pose_landmarker, hand_landmarker)
+        stream = SpeakerStream(landmarker, pose_landmarker, hand_landmarker, parser)
         while True:
             ret, frame = cap.read()
             if not ret:
@@ -227,5 +316,5 @@ def write_aligned_video(input_path: Path, source_frames: list[int], output_path:
 
 def process_speaker_video(input_path: Path, video_name: str, output_dir: Path, video_path: Path):
     df = analyze_speaker(input_path)
-    save_normalize_csv(df, video_name, output_dir, BODY_COLUMNS + QUALITY_COLUMNS)
+    save_normalize_csv(df, video_name, output_dir, BODY_COLUMNS + QUALITY_COLUMNS + TIMING_COLUMNS)
     write_aligned_video(input_path, df["source_frame"].tolist(), video_path)

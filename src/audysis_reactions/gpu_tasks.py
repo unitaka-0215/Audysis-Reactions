@@ -12,9 +12,15 @@ class GpuTask(NamedTuple):
     unload: Callable[[object], None]
 
 
-#工程ごとの処理
+#工程ごとの処理を実行する
+def gaze_task() -> GpuTask:
+    from audysis_reactions import listener_gaze
+    return GpuTask(listener_gaze.load_models, listener_gaze.run_listener_gaze,
+                   listener_gaze.output_path, listener_gaze.unload_models)
+
+
 GPU_TASKS: dict[str, GpuTask | None] = {
-    "gaze": None,
+    "gaze": gaze_task(),
     "background": None,
     "actions": None,
     "labels": None,

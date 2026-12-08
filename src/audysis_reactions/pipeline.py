@@ -2,7 +2,8 @@ import subprocess
 import traceback
 from importlib.metadata import version
 from pathlib import Path
-from audysis_reactions import video, speaker_stream, speaker_audio, transcript, body, quality
+from audysis_reactions import video, speaker_stream, speaker_audio, transcript, body, quality, face_parsing, face_parts, gaze
+from audysis_reactions.body import BODY_COLUMNS
 from audysis_reactions.speaker_stream import process_speaker_video
 from audysis_reactions.speaker_audio import process_speaker_audio, voice_output_path
 from audysis_reactions.transcript import process_transcript, transcript_output_path
@@ -44,8 +45,7 @@ def get_settings() -> dict:
             "sample_hz": speaker_stream.SAMPLE_HZ,
             "calibration_sec": speaker_stream.CALIBRATION_SEC,
             "one_euro": {
-                "min_cutoff": speaker_stream.ONE_EURO_MIN_CUTOFF,
-                "beta": speaker_stream.ONE_EURO_BETA,
+                "params": speaker_stream.ONE_EURO_PARAMS,
                 "d_cutoff": speaker_stream.ONE_EURO_D_CUTOFF,
             },
             "face_points": list(speaker_stream.SPEAKER_POINTS.values()),
@@ -77,15 +77,45 @@ def get_settings() -> dict:
                 "threshold": speaker_audio.VAD_THRESHOLD,
                 "neg_threshold": speaker_audio.VAD_NEG_THRESHOLD,
                 "min_speech_ms": speaker_audio.MIN_SPEECH_MS,
-                "min_silence_ms": speaker_audio.MIN_SILENCE_MS,
+                "end_confirm_ms": speaker_audio.SPEECH_END_CONFIRM_MS,
                 "speech_pad_ms": speaker_audio.SPEECH_PAD_MS,
             },
             "rms_window_ms": speaker_audio.RMS_WINDOW_MS,
             "pitch": {
-                "method": "parselmouth to_pitch_ac",
+                "method": "parselmouth to_pitch_ac(各コマ時刻までの音声のみ)",
+                "window_samples": speaker_audio.PITCH_WINDOW_SAMPLES,
                 "floor_hz": speaker_audio.PITCH_FLOOR_HZ,
                 "ceiling_hz": speaker_audio.PITCH_CEILING_HZ,
             },
+        },
+        "occlusion": {
+            "parser": face_parsing.BISENET_REPO + "/" + face_parsing.BISENET_FILE,
+            "speaker_device": speaker_stream.PARSER_DEVICE,
+            "listener_device": "cuda",
+            "parts": list(face_parts.PARTS),
+            "face_crop_scale": face_parts.FACE_CROP_SCALE,
+            "hand_dilate_ratio": face_parts.HAND_DILATE_RATIO,
+            "baseline_interval_sec": face_parts.BASELINE_INTERVAL_SEC,
+            "hand_overlap_min": face_parts.HAND_OVERLAP_MIN,
+            "hand_free_max": face_parts.HAND_FREE_MAX,
+            "visible_drop_ratio": face_parts.VISIBLE_DROP_RATIO,
+        },
+        "gaze": {
+            "torch": version("torch"),
+            "speaker": {
+                "method": "頭の向き+虹彩の位置",
+                "eye_width_to_radius": gaze.EYE_WIDTH_TO_RADIUS,
+                "eye_open_drop_ratio": gaze.EYE_OPEN_DROP_RATIO,
+                "eye_angle_max": gaze.EYE_ANGLE_MAX,
+            },
+            "listener": {
+                "model": gaze.L2CS_REPO + "/" + gaze.L2CS_FILE,
+                "input_size": gaze.L2CS_SIZE,
+                "face_scale": gaze.L2CS_FACE_SCALE,
+                "eye_open_drop_ratio": gaze.EYE_OPEN_DROP_RATIO,
+                "one_euro": speaker_stream.ONE_EURO_PARAMS["listener_gaze_angle"],
+            },
+            "convention": "度、画像の右・上が正",
         },
         "transcript": {
             "faster_whisper": version("faster-whisper"),
@@ -94,7 +124,8 @@ def get_settings() -> dict:
             "compute_type": transcript.WHISPER_COMPUTE_TYPE,
             "language": transcript.WHISPER_LANGUAGE,
             "beam_size": transcript.WHISPER_BEAM_SIZE,
-            "clips": "speaker_audioの発話区間",
+            "clips": "speaker_audioの発話区間を確定順に1つずつ",
+            "received_ms": "確定時刻から書き起こしを始め、実際の計算時間を足した時刻",
         },
     }
 
@@ -150,7 +181,7 @@ def process_video(session_id: str, session_name: str, role: str, video: dict):
     converted = run_stage(session_id, role + "_video", role, lambda: convert_30fps(input_path, output_dir), fps_path)
 
     def analyze():
-        save_normalize_csv(extract_timeseries(str(fps_path)), video_name, output_dir)
+        save_normalize_csv(extract_timeseries(str(fps_path)), video_name, output_dir, BODY_COLUMNS)
     update_video_status(video_id, "processing", "MediaPipeで解析中")
     run_stage(session_id, "features", role, analyze, csv_path, force = converted)
 

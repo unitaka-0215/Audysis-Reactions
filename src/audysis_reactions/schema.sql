@@ -117,12 +117,12 @@ CREATE TABLE IF NOT EXISTS processed_frames (
 -- 工程の定義
 INSERT INTO stages (id, label, role, device, version, output_folder, sort_order) VALUES
     ('validate', '動画の検証', 'each', 'cpu', 1, 'input', 1),
-    ('speaker_video', '話し手30Hz逐次解析', 'speaker', 'cpu', 2, 'video', 2),
+    ('speaker_video', '話し手30Hz逐次解析', 'speaker', 'cpu', 4, 'video', 2),
     ('speaker_audio', '音声抽出', 'speaker', 'cpu', 1, 'audio', 3),
     ('transcript', '文字起こし', 'speaker', 'cpu', 1, 'transcript', 4),
     ('listener_video', '聞き手30fps変換', 'listener', 'cpu', 1, 'features', 5),
-    ('features', 'MediaPipe解析', 'listener', 'cpu', 1, 'features', 6),
-    ('gaze', '視線推定', 'listener', 'gpu', 1, 'gaze', 7),
+    ('features', 'MediaPipe解析', 'listener', 'cpu', 3, 'features', 6),
+    ('gaze', '視線推定・顔の隠れ判定', 'listener', 'gpu', 2, 'gaze', 7),
     ('background', '背景除去', 'listener', 'gpu', 1, 'background', 8),
     ('clips', 'クリップ切出し', 'listener', 'cpu', 1, 'clips', 9),
     ('actions', '動作観察', 'listener', 'gpu', 1, 'actions', 10),
@@ -147,6 +147,7 @@ INSERT INTO stage_flows (from_stage_id, from_role, to_stage_id) VALUES
     ('validate', 'listener', 'listener_video'),
     ('listener_video', NULL, 'features'),
     ('listener_video', NULL, 'gaze'),
+    ('features', NULL, 'gaze'),
     ('listener_video', NULL, 'background'),
     ('features', NULL, 'clips'),
     ('clips', NULL, 'actions'),

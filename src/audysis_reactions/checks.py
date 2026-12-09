@@ -4,10 +4,10 @@ from pathlib import Path
 import pandas as pd
 from audysis_reactions.pipeline import video_paths
 from audysis_reactions.session import open_db, session_dir, session_videos, session_stage_list, record_check, release_hold
-from audysis_reactions.session import CPU_STAGES, ROLE_LABELS
+from audysis_reactions.session import CPU_STAGES, LATE_CPU_STAGES, ROLE_LABELS
 
 #品質の基準
-MIN_FACE_RATE = 0.8
+MIN_FACE_RATE = 0.9
 MAX_FRAME_GAP_SEC = 1.0
 MAX_DURATION_GAP_SEC = 1.0
 OUTPUT_FPS = 30
@@ -87,7 +87,10 @@ def check_cpu(session_id: str) -> list[dict]:
 
 def check_gpu(session_id: str) -> list[dict]:
     session, _, stages = load_session(session_id)
-    return [stage_item(session["name"], stage, True) for stage in stages if stage["device"] == "gpu"]
+    return [
+        stage_item(session["name"], stage, True) for stage in stages
+        if stage["device"] == "gpu" or stage["stage_id"] in LATE_CPU_STAGES
+    ]
 
 #処理全体の結果確認
 def check_overall(session_id: str) -> list[dict]:

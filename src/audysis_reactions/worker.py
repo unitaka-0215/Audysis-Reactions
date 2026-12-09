@@ -11,7 +11,7 @@ from audysis_reactions.pipeline import preprocess_session
 from audysis_reactions.session import init_db, claim_worker, beat_worker, release_worker
 from audysis_reactions.session import list_queued_sessions, finish_cpu_queue, finish_queue
 from audysis_reactions.session import list_stages, find_stage_targets, is_stage_current, reset_interrupted_stages
-from audysis_reactions.session import HEARTBEAT_TIMEOUT_SEC
+from audysis_reactions.session import HEARTBEAT_TIMEOUT_SEC, LATE_CPU_STAGES
 
 POLL_SEC = 1
 HEARTBEAT_SEC = 3
@@ -61,7 +61,8 @@ def run_gpu_once(attempted: dict[tuple[str, str, str], str]) -> bool:
         if session["phase"] >= 1 and session["halt_reason"] is None
     }
 
-    for stage in list_stages("gpu"):
+    late_stages = [stage for stage in list_stages("cpu") if stage["id"] in LATE_CPU_STAGES]
+    for stage in sorted(list_stages("gpu") + late_stages, key = lambda stage: stage["sort_order"]):
         task = GPU_TASKS.get(stage["id"])
         if task is None:
             continue

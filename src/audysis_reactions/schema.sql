@@ -41,10 +41,21 @@ CREATE TABLE IF NOT EXISTS videos (
     UNIQUE (session_id, role)
 );
 
+-- 複数動画に映る人を識別する
+CREATE TABLE IF NOT EXISTS participants (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    note TEXT,
+    face_embedding BLOB,
+    created_at TEXT NOT NULL
+);
+
 -- 動画内人物
 CREATE TABLE IF NOT EXISTS persons (
     id TEXT PRIMARY KEY,
-    video_id TEXT NOT NULL REFERENCES videos(id)
+    video_id TEXT NOT NULL REFERENCES videos(id),
+    participant_id TEXT REFERENCES participants(id),
+    submission_no INTEGER
 );
 
 -- 工程(処理媒体と処理内容)
@@ -118,17 +129,18 @@ CREATE TABLE IF NOT EXISTS processed_frames (
 INSERT INTO stages (id, label, role, device, version, output_folder, sort_order) VALUES
     ('validate', '動画の検証', 'each', 'cpu', 1, 'input', 1),
     ('speaker_video', '話し手30Hz逐次解析', 'speaker', 'cpu', 4, 'video', 2),
-    ('speaker_audio', '音声抽出', 'speaker', 'cpu', 1, 'audio', 3),
+    ('speaker_audio', '音声抽出', 'speaker', 'cpu', 2, 'audio', 3),
     ('transcript', '文字起こし', 'speaker', 'cpu', 1, 'transcript', 4),
     ('listener_video', '聞き手30fps変換', 'listener', 'cpu', 1, 'features', 5),
-    ('features', 'MediaPipe解析', 'listener', 'cpu', 3, 'features', 6),
-    ('gaze', '視線推定・顔の隠れ判定', 'listener', 'gpu', 2, 'gaze', 7),
-    ('background', '背景除去', 'listener', 'gpu', 1, 'background', 8),
-    ('clips', 'クリップ切出し', 'listener', 'cpu', 1, 'clips', 9),
-    ('actions', '動作観察', 'listener', 'gpu', 1, 'actions', 10),
-    ('labels', '発話・行動の分類と対応付け(LLM)', 'common', 'gpu', 1, 'labels', 11),
-    ('review', 'レビュー', 'common', 'manual', 1, 'review', 12),
-    ('dataset', 'データセット作成', 'common', 'cpu', 1, 'dataset', 13)
+    ('features', 'MediaPipe解析', 'listener', 'cpu', 4, 'features', 6),
+    ('gaze', '視線推定・顔の隠れ判定', 'listener', 'gpu', 4, 'gaze', 7),
+    ('motion', '動作値の表', 'listener', 'cpu', 1, 'motion', 8),
+    ('background', '背景除去', 'listener', 'gpu', 1, 'background', 9),
+    ('clips', 'クリップ切出し', 'listener', 'cpu', 1, 'clips', 10),
+    ('actions', '動作観察', 'listener', 'gpu', 1, 'actions', 11),
+    ('labels', '発話・行動の分類と対応付け(LLM)', 'common', 'gpu', 1, 'labels', 12),
+    ('review', 'レビュー', 'common', 'manual', 1, 'review', 13),
+    ('dataset', 'データセット作成', 'common', 'cpu', 1, 'dataset', 14)
 ON CONFLICT (id) DO UPDATE SET
     label = excluded.label,
     role = excluded.role,
@@ -153,6 +165,8 @@ INSERT INTO stage_flows (from_stage_id, from_role, to_stage_id) VALUES
     ('clips', NULL, 'actions'),
     ('background', NULL, 'actions'),
     ('gaze', NULL, 'labels'),
+    ('gaze', NULL, 'motion'),
+    ('motion', NULL, 'labels'),
     ('actions', NULL, 'labels'),
     ('labels', NULL, 'review'),
     ('review', NULL, 'dataset');

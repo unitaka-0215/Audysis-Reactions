@@ -1,12 +1,19 @@
 import { useEffect, useState } from 'react'
 import CheckTable from './CheckTable'
 import PhaseBadge from './PhaseBadge'
+import ParticipantPicker, { PARTICIPANT_LIST_ID, participantLabel } from './ParticipantPicker'
 import { ROLE_LABELS, WORKER_STOPPED_MESSAGE } from './sessionState'
-import type { SessionState, SessionsResponse } from './sessionState'
+import type { Participant, SessionState, SessionsResponse } from './sessionState'
 
 const POLL_MS = 2000
 
-function SessionResult({ session }: { session: SessionState }) {
+type ResultProps = {
+  session: SessionState
+  participants: Participant[]
+  onParticipantsChanged: () => void
+}
+
+function SessionResult({ session, participants, onParticipantsChanged }: ResultProps) {
   return (
     <div className="session">
       <h3>
@@ -21,6 +28,12 @@ function SessionResult({ session }: { session: SessionState }) {
             {video.warnings.map((warning) => (
               <span key={warning} className="detail warning">⚠ {warning}</span>
             ))}
+            <ParticipantPicker
+              sessionId={session.id}
+              video={video}
+              participants={participants}
+              onChanged={onParticipantsChanged}
+            />
           </li>
         ))}
       </ul>
@@ -34,6 +47,23 @@ function ResultsPage() {
   const [sessions, setSessions] = useState<SessionState[]>([])
   const [workerAlive, setWorkerAlive] = useState(true)
   const [message, setMessage] = useState('')
+  const [participants, setParticipants] = useState<Participant[]>([])
+
+  //参加者の一覧情報を読み込む
+  async function loadParticipants() {
+    try {
+      const response = await fetch('/api/participants')
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      const body: { participants: Participant[] } = await response.json()
+      setParticipants(body.participants)
+    } catch {
+      setMessage('参加者一覧を取得できませんでした')
+    }
+  }
+
+  useEffect(() => {
+    loadParticipants()
+  }, [])
 
   useEffect(() => {
     async function load() {
@@ -66,12 +96,21 @@ function ResultsPage() {
 
         <h3 className="group-title">問題があり停止したセッション({halted.length})</h3>
         {halted.length === 0 && <p className="note">ありません</p>}
-        {halted.map((session) => <SessionResult key={session.id} session={session} />)}
+        {halted.map((session) => (
+          <SessionResult key={session.id} session={session} participants={participants} onParticipantsChanged={loadParticipants} />
+        ))}
 
         <h3 className="group-title">GPU処理まで終えたセッション({finished.length})</h3>
         {finished.length === 0 && <p className="note">ありません</p>}
-        {finished.map((session) => <SessionResult key={session.id} session={session} />)}
+        {finished.map((session) => (
+          <SessionResult key={session.id} session={session} participants={participants} onParticipantsChanged={loadParticipants} />
+        ))}
       </div>
+      <datalist id={PARTICIPANT_LIST_ID}>
+        {participants.map((participant) => (
+          <option key={participant.id} value={participantLabel(participant)} />
+        ))}
+      </datalist>
     </section>
   )
 }

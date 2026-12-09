@@ -18,6 +18,16 @@ export type VideoState = {
   height: number | null
   duration_sec: number | null
   updated_at: string
+  participant_id: string | null
+  participant_name: string | null
+  submission_no: number | null
+}
+
+export type Participant = {
+  id: string
+  name: string
+  note: string | null
+  video_count: number
 }
 
 export type StageState = {

@@ -26,7 +26,7 @@ SCHEMA_PATH = Path(__file__).parent / "schema.sql"
 #フォルダ構造
 SESSION_FOLDERS = {
     "speaker": ["input", "video", "audio", "transcript"],
-    "listener": ["input", "features", "gaze", "background", "clips", "actions"],
+    "listener": ["input", "features", "gaze", "motion", "background", "clips", "actions"],
     "common": ["labels", "review", "dataset"],
 }
 
@@ -96,11 +96,15 @@ ADDED_COLUMNS = [
     ("sessions", "halt_reason", str, None),
     ("sessions", "checks", str, None),
     ("sessions", "excluded", int, 0),
+    ("persons", "participant_id", str, None),
+    ("persons", "submission_no", int, None),
 ]
 
 CHECK_STEPS = ["cpu", "gpu", "overall"]
 
 CPU_STAGES = {"speaker_video", "speaker_audio", "transcript", "listener_video", "features"}
+
+LATE_CPU_STAGES = {"motion"}
 
 PHASE_LABELS = {0: "CPU処理前", 1: "CPU済み", 2: "GPU済み", 3: "確認待ち"}
 
@@ -145,6 +149,7 @@ def init_db():
                 db[table].add_column(column, kind, not_null_default = default)
         set_flow_devices(db)
         sync_stage_devices(db)
+        add_missing_stages(db)
         for session in list(db["sessions"].rows_where("halt_reason is not null and status != 'hold'")):
             db["sessions"].update(session["id"], {"status": "hold"})
 
@@ -156,6 +161,27 @@ def set_flow_devices(db: Database):
         after = devices[flow["to_stage_id"]]
         device = before if before == after else before + "→" + after
         db["stage_flows"].update((flow["from_stage_id"], flow["to_stage_id"]), {"device": device})
+
+#処理済みセッションに工程を追加する
+def add_missing_stages(db: Database):
+    session_ids = set()
+    for video in list(db["videos"].rows):
+        for stage in list(db["stages"].rows_where("role = ?", [video["role"]])):
+            key = (video["session_id"], stage["id"], video["role"])
+            if get_session_stage(db, *key) is not None:
+                continue
+            db["session_stages"].insert({
+                "session_id": video["session_id"],
+                "stage_id": stage["id"],
+                "role": video["role"],
+                "device": stage["device"],
+                "status": "waiting",
+                "version": stage["version"],
+            })
+            session_ids.add(video["session_id"])
+    for session_id in session_ids:
+        refresh_ready_stages(db, session_id)
+        refresh_session(db, session_id)
 
 #音声処理をセッションに反映する
 def sync_stage_devices(db: Database):
@@ -799,6 +825,56 @@ def session_stage_list(db: Database, session_id: str) -> list[dict]:
     stages.sort(key = lambda stage: (definitions[stage["stage_id"]]["sort_order"], stage["role"]))
     return stages
 
+#動画内人物と参加者
+def video_person(db: Database, video_id: str) -> dict:
+    person = next(db["persons"].rows_where("video_id = ?", [video_id]), None)
+    participant_id = person["participant_id"] if person else None
+    participant = db["participants"].get(participant_id) if participant_id else None
+    return {
+        "participant_id": participant_id,
+        "participant_name": participant["name"] if participant else None,
+        "submission_no": person["submission_no"] if person else None,
+    }
+
+def list_participants() -> list[dict]:
+    with open_db() as db:
+        counts = {}
+        for person in db["persons"].rows_where("participant_id is not null"):
+            counts[person["participant_id"]] = counts.get(person["participant_id"], 0) + 1
+        return [
+            {"id": participant["id"], "name": participant["name"], "note": participant["note"],
+             "video_count": counts.get(participant["id"], 0)}
+            for participant in db["participants"].rows_where(order_by = "id")
+        ]
+
+
+#参加者の登録と割り当て
+def create_participant(name: str, note: str | None = None) -> dict:
+    name = name.strip()
+    if not name:
+        raise ValueError("参加者の名前を入力してください")
+    with locked_db() as db:
+        numbers = [int(participant["id"][1:]) for participant in db["participants"].rows if participant["id"][1:].isdigit()]
+        participant_id = "P" + str(max(numbers, default = 0) + 1).zfill(4)
+        db["participants"].insert({"id": participant_id, "name": name, "note": note, "created_at": now()})
+    return {"id": participant_id, "name": name, "note": note, "video_count": 0}
+
+def assign_participant(session_id: str, role: str, participant_id: str | None, submission_no: int | None):
+    with locked_db() as db:
+        video = next(db["videos"].rows_where("session_id = ? and role = ?", [session_id, role]), None)
+        if video is None:
+            raise ValueError("動画が見つかりません")
+        if participant_id is not None and db["participants"].count_where("id = ?", [participant_id]) == 0:
+            raise ValueError("参加者が見つかりません")
+        person = next(db["persons"].rows_where("video_id = ?", [video["id"]]), None)
+        values = {"participant_id": participant_id, "submission_no": submission_no}
+        if person is None:
+            db["persons"].insert({"id": uuid.uuid4().hex, "video_id": video["id"], **values})
+        else:
+            db["persons"].update(person["id"], values)
+
+    write_session_json(session_id)
+
 #セッションの処理状態
 def get_session_status(session_id: str) -> dict | None:
     with open_db() as db:
@@ -809,7 +885,8 @@ def get_session_status(session_id: str) -> dict | None:
             {"role": video["role"], "original_name": video["original_name"], "status": video["status"],
              "step": video["step"], "error": video["error"], "warnings": json.loads(video["warnings"] or "[]"),
              "fps": video["fps"], "width": video["width"], "height": video["height"],
-             "duration_sec": video["duration_sec"], "updated_at": video["updated_at"]}
+             "duration_sec": video["duration_sec"], "updated_at": video["updated_at"],
+             **video_person(db, video["id"])}
             for video in session_videos(db, session_id)
         ]
         queue_id = session["queue_id"]
@@ -872,7 +949,10 @@ def write_session_json(session_id: str):
                 "role": video["role"],
                 "original_name": video["original_name"],
                 "sha256": video["sha256"],
-                "persons": [{"id": person["id"]} for person in persons[video["id"]]],
+                "persons": [
+                    {"id": person["id"], "participant_id": person["participant_id"], "submission_no": person["submission_no"]}
+                    for person in persons[video["id"]]
+                ],
                 "info": {column: video[column] for column in INFO_COLUMNS},
                 "frame_interval": json.loads(video["frame_interval"]) if video["frame_interval"] else None,
                 "warnings": json.loads(video["warnings"]) if video["warnings"] else [],

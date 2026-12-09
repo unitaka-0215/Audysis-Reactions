@@ -5,6 +5,7 @@ import numpy as np
 import pandas as pd
 from audysis_reactions.body import HAND_POINTS, HAND_SIDES
 from audysis_reactions.face_parsing import crop_matrix, PARSE_LABELS, PARSE_SIZE
+from audysis_reactions.video import BLENDSHAPES
 
 #隠れ判定の設定
 FACE_CROP_SCALE = 1.6
@@ -50,7 +51,23 @@ PART_DERIVED = {
     "eye_left": ["eye_left_open", "gaze_left_h", "gaze_left_v"],
 }
 
-POINT_SUFFIXES = ["_x", "_y", "_z", "_x_norm", "_y_norm", "_z_norm", "_x_speed", "_y_speed", "_z_speed"]
+#表情係数の部位
+def blendshape_parts(name: str) -> list[str]:
+    side = "_left" if name.endswith("Left") else "_right" if name.endswith("Right") else None
+    if name.startswith("eye"):
+        return ["eye" + side]
+    if name.startswith(("brow", "cheek")):
+        part = "brow" if name.startswith("brow") else "cheek"
+        return [part + side] if side else [part + "_right", part + "_left"]
+    if name.startswith("nose"):
+        return ["nose"]
+    if name == "jawOpen" or name == "mouthShrugLower":
+        return ["mouth", "chin"]
+    if name.startswith("jaw"):
+        return ["chin"]
+    return ["mouth"]
+
+POINT_SUFFIXES =["_x", "_y", "_z", "_x_norm", "_y_norm", "_z_norm", "_x_speed", "_y_speed", "_z_speed"]
 
 OCCLUSION_COLUMNS = ["face_parsed"] + [
     part + "_" + kind for part in PARTS for kind in ["hand_overlap", "visible", "occluded"]
@@ -96,6 +113,10 @@ def occluded_columns(point_names, columns) -> dict[str, list[str]]:
         part = point_part(name)
         if part is not None:
             result[part] += [name + suffix for suffix in POINT_SUFFIXES if name + suffix in columns]
+    for name in BLENDSHAPES:
+        if "bs_" + name in columns:
+            for part in blendshape_parts(name):
+                result[part].append("bs_" + name)
     return result
 
 #隠れた部位の列を空欄にする

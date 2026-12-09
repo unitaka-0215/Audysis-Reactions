@@ -39,6 +39,7 @@ def get_settings() -> dict:
             "min_face_presence_confidence": video.MIN_FACE_PRESENCE_CONFIDENCE,
             "min_tracking_confidence": video.MIN_TRACKING_CONFIDENCE,
             "speed_frames": video.SPEED_FRAMES,
+            "listener_blendshapes": video.BLENDSHAPES,
         },
         "speaker": {
             "input": "1フレームずつ逐次処理",
@@ -80,7 +81,11 @@ def get_settings() -> dict:
                 "end_confirm_ms": speaker_audio.SPEECH_END_CONFIRM_MS,
                 "speech_pad_ms": speaker_audio.SPEECH_PAD_MS,
             },
-            "rms_window_ms": speaker_audio.RMS_WINDOW_MS,
+            "rms": {
+                "window_ms": speaker_audio.RMS_WINDOW_MS,
+                "window": "各コマ時刻までの過去の音声のみ",
+                "normalize": "その時点までの発話中(speech_active)の中央値との差",
+            },
             "pitch": {
                 "method": "parselmouth to_pitch_ac(各コマ時刻までの音声のみ)",
                 "window_samples": speaker_audio.PITCH_WINDOW_SAMPLES,

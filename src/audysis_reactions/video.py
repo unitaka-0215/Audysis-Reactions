@@ -8,6 +8,7 @@ import numpy as np
 import mediapipe as mp
 import pandas as pd
 from mediapipe.tasks.python import vision, BaseOptions
+from mediapipe.tasks.python.vision.face_landmarker import Blendshapes
 from audysis_reactions.output import write_output
 MODEL_PATH = "models/mediaPipeModels/face_landmarker.task"
 
@@ -49,6 +50,13 @@ POINTS = {
 #目の空き加減に用いる特徴点
 RIGHT_EYE_OPEN_POINTS = (33, 160, 158, 133, 153, 144)
 LEFT_EYE_OPEN_POINTS = (362, 385, 387, 263, 373, 380)
+
+def camel_case(name: str) -> str:
+  first, *rest = name.lower().split("_")
+  return first + "".join(word.capitalize() for word in rest)
+
+BLENDSHAPES = [camel_case(shape.name) for shape in Blendshapes if shape != Blendshapes.NEUTRAL]
+BLENDSHAPE_COLUMNS = ["bs_" + name for name in BLENDSHAPES]
 
 #動画の情報を取得
 def get_video_info(path: str) -> dict:
@@ -97,7 +105,7 @@ def convert_30fps(path: str | Path, output_dir: Path) -> Path:
 
   return output_path
 
-def create_landmarker():
+def create_landmarker(blendshapes: bool = False):
   options = vision.FaceLandmarkerOptions(
     base_options = BaseOptions(model_asset_path=MODEL_PATH),
     running_mode = vision.RunningMode.VIDEO,
@@ -105,16 +113,28 @@ def create_landmarker():
     min_face_detection_confidence = MIN_FACE_DETECTION_CONFIDENCE,
     min_face_presence_confidence = MIN_FACE_PRESENCE_CONFIDENCE,
     min_tracking_confidence = MIN_TRACKING_CONFIDENCE,
+    output_face_blendshapes = blendshapes,
     output_facial_transformation_matrixes = True
    )
   return vision.FaceLandmarker.create_from_options(options)
 
-#顔のランドマークと変換行列を検出
-def detect_face(frame, landmarker, timestamp) -> tuple[list[dict] | None, list | None]:
-
+def run_face_landmarker(frame, landmarker, timestamp):
   rgb_image = cv2.cvtColor (frame, cv2.COLOR_BGR2RGB)
   mediapipe_image = mp.Image(image_format = mp.ImageFormat.SRGB, data = rgb_image)
-  result = landmarker.detect_for_video(mediapipe_image, timestamp)
+  return landmarker.detect_for_video(mediapipe_image, timestamp)
+
+#顔特徴点と変換行列の検出
+def detect_face(frame, landmarker, timestamp) -> tuple[list[dict] | None, list | None]:
+  return face_from_result(run_face_landmarker(frame, landmarker, timestamp), frame)
+
+#表情係数の取得
+def blendshape_features(result) -> dict:
+  if not result.face_blendshapes:
+    return dict.fromkeys(BLENDSHAPE_COLUMNS)
+  scores = {category.category_name: category.score for category in result.face_blendshapes[0]}
+  return {"bs_" + name: scores.get(name) for name in BLENDSHAPES}
+
+def face_from_result(result, frame) -> tuple[list[dict] | None, list | None]:
 
   if not result.face_landmarks:
     return None, None
@@ -247,7 +267,7 @@ def extract_timeseries(path:str) -> pd.DataFrame:
     face_height_depth_values.append(value)
     return calc_mode(face_height_depth_values)
 
-  with create_landmarker() as landmarker, create_pose_landmarker() as pose_landmarker, \
+  with create_landmarker(blendshapes = True) as landmarker, create_pose_landmarker() as pose_landmarker, \
       create_hand_landmarker() as hand_landmarker:
     while True:
       ret, frame = cap.read()
@@ -255,12 +275,14 @@ def extract_timeseries(path:str) -> pd.DataFrame:
         break
 
       timestamp = int((frame_index - 1) * 1000 / fps)
-      landmarks, matrix = detect_face(frame, landmarker, timestamp)
+      result = run_face_landmarker(frame, landmarker, timestamp)
+      landmarks, matrix = face_from_result(result, frame)
       row = {"frame": frame_index, "timestamp_ms": timestamp, "success": landmarks is not None}
 
       video_height, video_width = frame.shape[:2]
       row |= frame_features(landmarks, matrix, video_width, video_height, scale_by_all_frames)
       row |= calc_eye_features(landmarks)
+      row |= blendshape_features(result)
 
       pose, hands = detect_body(frame, pose_landmarker, hand_landmarker, timestamp)
       row |= body_features(pose, hands, min(video_width, video_height))

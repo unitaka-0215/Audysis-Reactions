@@ -108,13 +108,12 @@ def find_speech_segments(probs: np.ndarray, duration_ms: float) -> tuple[list[tu
         segments.append((max(0.0, begin - SPEECH_PAD_MS), min(duration_ms, end + SPEECH_PAD_MS), min(duration_ms, confirmed)))
     return segments, active
 
-#各コマでの声量・高さ
+#各コマの声量・高さ
 def calc_rms_db(samples: np.ndarray, times_ms: np.ndarray) -> np.ndarray:
-    half = int(RMS_WINDOW_MS / 2 * AUDIO_SAMPLE_RATE / 1000)
+    window = int(RMS_WINDOW_MS * AUDIO_SAMPLE_RATE / 1000)
     squared = np.concatenate([[0.0], np.cumsum(samples.astype(np.float64) ** 2)])
-    centers = np.round(times_ms * AUDIO_SAMPLE_RATE / 1000).astype(int)
-    begins = np.clip(centers - half, 0, len(samples))
-    ends = np.clip(centers + half, 0, len(samples))
+    ends = np.clip(np.round(times_ms * AUDIO_SAMPLE_RATE / 1000).astype(int), 0, len(samples))
+    begins = np.clip(ends - window, 0, len(samples))
     counts = np.maximum(ends - begins, 1)
     rms = np.sqrt((squared[ends] - squared[begins]) / counts)
     with np.errstate(divide = "ignore"):
@@ -136,25 +135,21 @@ def calc_f0(samples: np.ndarray, times_ms: np.ndarray) -> np.ndarray:
             f0[i] = values[-1]
     return f0
 
+#各コマ時刻までの中央値
+def running_median(values: np.ndarray, use: np.ndarray) -> np.ndarray:
+    medians = np.full(len(values), np.nan)
+    seen = []
+    for i, (value, used) in enumerate(zip(values, use)):
+        if used and not np.isnan(value):
+            bisect.insort(seen, value)
+        if seen:
+            middle = len(seen) // 2
+            medians[i] = seen[middle] if len(seen) % 2 else (seen[middle - 1] + seen[middle]) / 2
+    return medians
+
 #過去の中央値差を出力
 def calc_running_semitone(f0: np.ndarray) -> np.ndarray:
-    semitone = np.full(len(f0), np.nan)
-    voiced = []
-    for i, value in enumerate(f0):
-        if np.isnan(value):
-            continue
-        bisect.insort(voiced, value)
-        middle = len(voiced) // 2
-        median = voiced[middle] if len(voiced) % 2 else (voiced[middle - 1] + voiced[middle]) / 2
-        semitone[i] = 12 * np.log2(value / median)
-    return semitone
-
-def relative_to_speech(values: np.ndarray, is_speech: np.ndarray) -> tuple[np.ndarray, float | None]:
-    voiced = values[is_speech & ~np.isnan(values)]
-    if voiced.size == 0:
-        return np.full(values.shape, np.nan), None
-    median = float(np.median(voiced))
-    return values - median, median
+    return 12 * np.log2(f0 / running_median(f0, ~np.isnan(f0)))
 
 
 #発話の特徴を抽出する
@@ -170,12 +165,12 @@ def analyze_voice(samples: np.ndarray, timeline: pd.DataFrame) -> tuple[pd.DataF
     is_speech = segment_ids > 0
     in_audio = times_ms < duration_ms
 
-    prob_index = np.clip((times_ms // VAD_WINDOW_MS).astype(int), 0, len(probs) - 1)
-    rms_db = calc_rms_db(samples, times_ms)
-    rms_db_norm, _ = relative_to_speech(rms_db, is_speech)
-
     known = np.floor(times_ms / VAD_WINDOW_MS).astype(int) - 1
-    speech_active = (known >= 0) & active[np.clip(known, 0, len(active) - 1)]
+    known_index = np.clip(known, 0, len(probs) - 1)
+    speech_active = (known >= 0) & active[known_index]
+
+    rms_db = calc_rms_db(samples, times_ms)
+    rms_db_norm = rms_db - running_median(rms_db, speech_active & in_audio)
 
     f0 = calc_f0(samples, times_ms)
     f0[~speech_active] = np.nan
@@ -185,7 +180,7 @@ def analyze_voice(samples: np.ndarray, timeline: pd.DataFrame) -> tuple[pd.DataF
         "frame": timeline["frame"],
         "timestamp_ms": times_ms,
         "in_audio": in_audio,
-        "speech_prob": np.where(in_audio, probs[prob_index], np.nan),
+        "speech_prob": np.where(in_audio & (known >= 0), probs[known_index], np.nan),
         "is_speech": is_speech,
         "speech_segment": np.where(is_speech, segment_ids, 0),
         "speech_active": speech_active,

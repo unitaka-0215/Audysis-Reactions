@@ -19,8 +19,13 @@ def gaze_task() -> GpuTask:
                    listener_gaze.output_path, listener_gaze.unload_models)
 
 
+def motion_task() -> GpuTask:
+    from audysis_reactions import motion
+    return GpuTask(motion.load_models, motion.run_motion_table, motion.output_path, motion.unload_models)
+
 GPU_TASKS: dict[str, GpuTask | None] = {
     "gaze": gaze_task(),
+    "motion": motion_task(),
     "background": None,
     "actions": None,
     "labels": None,

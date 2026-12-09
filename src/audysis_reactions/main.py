@@ -8,6 +8,7 @@ from pathlib import Path
 from audysis_reactions.session import init_db, register_session, queue_session, get_session_status, list_session_ids
 from audysis_reactions.session import list_waiting_sessions, reset_all, has_active_sessions, pair_videos
 from audysis_reactions.session import worker_alive, reset_interrupted_stages, requeue_session, set_excluded
+from audysis_reactions.session import list_participants, create_participant, assign_participant
 from audysis_reactions.session import UPLOAD_TMP_DIR, ROLE_LABELS, CPU_STAGES
 from audysis_reactions.checks import continue_session
 from audysis_reactions.gpu_tasks import GPU_TASKS
@@ -120,6 +121,34 @@ def run_session_action(session_id: str, action: str):
         handler(session_id)
     except ValueError as error:
         raise HTTPException(status_code = 409, detail = str(error))
+    return {"done": True}
+
+#参加者・割り当ての入力
+class ParticipantRequest(BaseModel):
+    name: str
+    note: str | None = None
+
+class AssignRequest(BaseModel):
+    participant_id: str | None = None
+    submission_no: int | None = None
+
+@app.get("/api/participants")
+def read_participants():
+    return {"participants": list_participants()}
+
+@app.post("/api/participants")
+def add_participant(request: ParticipantRequest):
+    try:
+        return create_participant(request.name, request.note)
+    except ValueError as error:
+        raise HTTPException(status_code = 400, detail = str(error))
+
+@app.put("/api/sessions/{session_id}/videos/{role}/participant")
+def update_participant(session_id: str, role: str, request: AssignRequest):
+    try:
+        assign_participant(session_id, role, request.participant_id, request.submission_no)
+    except ValueError as error:
+        raise HTTPException(status_code = 404, detail = str(error))
     return {"done": True}
 
 #セッションの出力を削除する

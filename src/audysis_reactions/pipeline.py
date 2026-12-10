@@ -3,6 +3,7 @@ import traceback
 from importlib.metadata import version
 from pathlib import Path
 from audysis_reactions import video, speaker_stream, speaker_audio, transcript, body, quality, face_parsing, face_parts, gaze
+from audysis_reactions import background
 from audysis_reactions.body import BODY_COLUMNS
 from audysis_reactions.speaker_stream import process_speaker_video
 from audysis_reactions.speaker_audio import process_speaker_audio, voice_output_path
@@ -121,6 +122,21 @@ def get_settings() -> dict:
                 "one_euro": speaker_stream.ONE_EURO_PARAMS["listener_gaze_angle"],
             },
             "convention": "度、画像の右・上が正",
+        },
+        "background": {
+            "sam2": version("sam-2"),
+            "matanyone2": version("matanyone2"),
+            "mask_model": background.SAM2_MODEL,
+            "matting_model": background.MATANYONE_MODEL,
+            "prompt_points": ["face"] + background.BODY_PROMPT_POINTS,
+            "min_visibility": background.MIN_VISIBILITY,
+            "unit": "clips工程のクリップごと",
+            "process_short_side": background.PROCESS_SHORT_SIDE,
+            "output_short_side": background.OUTPUT_SHORT_SIDE,
+            "warmup_steps": background.WARMUP_STEPS,
+            "mask_dilate": background.MASK_DILATE,
+            "mask_erode": background.MASK_ERODE,
+            "color_bgr": background.BACKGROUND_COLOR,
         },
         "transcript": {
             "faster_whisper": version("faster-whisper"),

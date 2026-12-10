@@ -1,3 +1,5 @@
+#各種設定
+
 [project]
 name = "audysis-reactions"
 version = "0.1.0"
@@ -24,6 +26,8 @@ dependencies = [
     "torch>=2.11.0",
     "torchvision>=0.26.0",
     "uvicorn[standard]>=0.54.0",
+    "sam-2 @ git+https://github.com/facebookresearch/sam2",
+    "matanyone2 @ git+https://github.com/pq-yang/MatAnyone2",
 ]
 
 [project.scripts]
@@ -39,6 +43,23 @@ build-backend = "uv_build"
 dev = [
     "pandas-stubs>=3.1.0.261029",
 ]
+
+[tool.uv]
+override-dependencies = [
+    "gradio; sys_platform == 'never'",
+    "pyside6; sys_platform == 'never'",
+    "pyqtdarktheme; sys_platform == 'never'",
+    "cchardet; sys_platform == 'never'",
+    "netifaces; sys_platform == 'never'",
+    "thinplate @ git+https://github.com/cheind/py-thin-plate-spline ; sys_platform == 'never'",
+    "pycocotools; sys_platform == 'never'",
+    "tensorboard; sys_platform == 'never'",
+    "hickle; sys_platform == 'never'",
+    "gdown; sys_platform == 'never'",
+    "huggingface-hub>=0.36.2",
+    "imageio>=2.25.0",
+]
+build-constraint-dependencies = ["hatchling<1.26"]
 
 [tool.uv.sources]
 torch = [{ index = "pytorch-cu128" }]

@@ -104,7 +104,7 @@ CHECK_STEPS = ["cpu", "gpu", "overall"]
 
 CPU_STAGES = {"speaker_video", "speaker_audio", "transcript", "listener_video", "features"}
 
-LATE_CPU_STAGES = {"motion"}
+LATE_CPU_STAGES = {"motion", "clips"}
 
 PHASE_LABELS = {0: "CPU処理前", 1: "CPU済み", 2: "GPU済み", 3: "確認待ち"}
 

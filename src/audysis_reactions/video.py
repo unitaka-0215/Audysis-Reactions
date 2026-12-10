@@ -410,18 +410,17 @@ def blank_failed_frames(df: pd.DataFrame, keep_columns: list[str] = []) -> pd.Da
   blank_columns = [col for col in df.columns if col not in KEEP_COLUMNS + keep_columns + ["blank_reason"]]
   df[blank_columns] = df[blank_columns].astype(object).mask(failed, None)
 
-  #空欄にした理由
+  df = df.copy()
   if "blank_reason" not in df.columns:
     df.insert(df.columns.get_loc("success") + 1, "blank_reason", np.where(failed, "success_0", ""))
 
   return df
 
 
-#正規化したCSVの保存先
+#動画ファイルの保存
 def normalize_output_path(video_name: str, output_dir: Path) -> Path:
   return output_dir / (Path(video_name).stem + "-normalize.csv")
 
-#「動画名-normalize.csv」で保存する
 def save_normalize_csv(df: pd.DataFrame, video_name: str, output_dir: Path, keep_columns: list[str] = []) -> Path:
 
   output_path = normalize_output_path(video_name, output_dir)

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import CheckTable from './CheckTable'
 import PhaseBadge from './PhaseBadge'
+import QualityNotes from './QualityNotes'
 import ParticipantPicker, { PARTICIPANT_LIST_ID, participantLabel } from './ParticipantPicker'
 import { ROLE_LABELS, WORKER_STOPPED_MESSAGE } from './sessionState'
 import type { Participant, SessionState, SessionsResponse } from './sessionState'
@@ -28,6 +29,7 @@ function SessionResult({ session, participants, onParticipantsChanged }: ResultP
             {video.warnings.map((warning) => (
               <span key={warning} className="detail warning">⚠ {warning}</span>
             ))}
+            <QualityNotes session={session} role={video.role} />
             <ParticipantPicker
               sessionId={session.id}
               video={video}

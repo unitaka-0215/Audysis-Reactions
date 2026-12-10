@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import PhaseBadge from './PhaseBadge'
+import QualityNotes from './QualityNotes'
 import StageQueue from './StageQueue'
 import { ROLE_LABELS, WORKER_STOPPED_MESSAGE, deviceQueue } from './sessionState'
 import type { QueueGroup, Role, SessionState, SessionsResponse } from './sessionState'
@@ -112,6 +113,7 @@ function SessionProgress({ start, onRunningChange }: SessionProgressProps) {
                     {video.warnings.map((warning) => (
                       <span key={warning} className="detail warning">⚠ {warning}</span>
                     ))}
+                    <QualityNotes session={session} role={video.role} />
                   </td>
                 </tr>
               ))}

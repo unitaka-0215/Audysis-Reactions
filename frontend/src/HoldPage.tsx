@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import CheckTable from './CheckTable'
 import PhaseBadge from './PhaseBadge'
+import QualityNotes from './QualityNotes'
 import { CHECK_LABELS, ROLE_LABELS, WORKER_STOPPED_MESSAGE } from './sessionState'
 import type { CheckStep, SessionState, SessionsResponse, VideoState } from './sessionState'
 
@@ -53,6 +54,7 @@ function HoldSession({ session, busy, onAction }: HoldSessionProps) {
             {video.warnings.map((warning) => (
               <span key={warning} className="detail warning">⚠ {warning}</span>
             ))}
+            <QualityNotes session={session} role={video.role} />
           </li>
         ))}
       </ul>

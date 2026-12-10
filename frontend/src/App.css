@@ -345,8 +345,15 @@
   td.check.ng {
     color: #e5484d;
   }
-  td.check.pending {
+  td.check.pending,
+  td.check.warn {
     color: #d97706;
+  }
+
+  .quality-notes summary {
+    font-size: 13px;
+    color: #d97706;
+    cursor: pointer;
   }
 
   .detail-cell {

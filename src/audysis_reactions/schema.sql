@@ -135,8 +135,8 @@ INSERT INTO stages (id, label, role, device, version, output_folder, sort_order)
     ('features', 'MediaPipe解析', 'listener', 'cpu', 4, 'features', 6),
     ('gaze', '視線推定・顔の隠れ判定', 'listener', 'gpu', 4, 'gaze', 7),
     ('motion', '動作値の表', 'listener', 'cpu', 1, 'motion', 8),
-    ('background', '背景除去', 'listener', 'gpu', 1, 'background', 9),
-    ('clips', 'クリップ切出し', 'listener', 'cpu', 1, 'clips', 10),
+    ('clips', 'クリップ切出し', 'listener', 'cpu', 1, 'clips', 9),
+    ('background', '背景除去', 'listener', 'gpu', 1, 'background', 10),
     ('actions', '動作観察', 'listener', 'gpu', 1, 'actions', 11),
     ('labels', '発話・行動の分類と対応付け(LLM)', 'common', 'gpu', 1, 'labels', 12),
     ('review', 'レビュー', 'common', 'manual', 1, 'review', 13),
@@ -149,6 +149,7 @@ ON CONFLICT (id) DO UPDATE SET
     output_folder = excluded.output_folder,
     sort_order = excluded.sort_order;
 
+
 -- 工程の流れ（ファイル内容の置き換え）
 DELETE FROM stage_flows;
 INSERT INTO stage_flows (from_stage_id, from_role, to_stage_id) VALUES
@@ -160,9 +161,8 @@ INSERT INTO stage_flows (from_stage_id, from_role, to_stage_id) VALUES
     ('listener_video', NULL, 'features'),
     ('listener_video', NULL, 'gaze'),
     ('features', NULL, 'gaze'),
-    ('listener_video', NULL, 'background'),
     ('features', NULL, 'clips'),
-    ('clips', NULL, 'actions'),
+    ('clips', NULL, 'background'),
     ('background', NULL, 'actions'),
     ('gaze', NULL, 'labels'),
     ('gaze', NULL, 'motion'),

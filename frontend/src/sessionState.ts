@@ -51,8 +51,9 @@ export type CheckStep = 'cpu' | 'gpu' | 'overall'
 
 export type CheckItem = {
   label: string
-  status: 'ok' | 'ng' | 'pending'
+  status: 'ok' | 'ng' | 'warn' | 'pending'
   detail: string
+  role?: Role | null
 }
 
 export type CheckResult = {
@@ -122,7 +123,15 @@ export const CHECK_LABELS: Record<CheckStep, string> = {
 export const CHECK_STATUS_LABELS: Record<CheckItem['status'], string> = {
   ok: '問題なし',
   ng: '問題あり',
+  warn: '要確認',
   pending: '未完了',
+}
+
+//各処理の確認項目
+export function qualityWarnings(session: SessionState, role: Role): CheckItem[] {
+  return Object.values(session.checks).flatMap((check) =>
+    check ? check.items.filter((item) => item.status === 'warn' && item.role === role) : [],
+  )
 }
 
 export const WORKER_STOPPED_MESSAGE = 'ジョブ管理プロセスが動いていません。audysis-worker を起動してください'

@@ -22,6 +22,10 @@ STAGE_ROLE_LABELS = {**ROLE_LABELS, "common": "共通"}
 def item(label: str, ok: bool, detail: str = "") -> dict:
     return {"label": label, "status": "ok" if ok else "ng", "detail": detail}
 
+def quality_item(label: str, ok: bool, detail: str, role: str | None = None) -> dict:
+    return {"label": label, "status": "ok" if ok else "warn", "detail": detail, "role": role}
+
+
 #セッションの情報を取得
 def load_session(session_id: str) -> tuple[dict, list[dict], list[dict]]:
     with open_db() as db:
@@ -54,13 +58,13 @@ def frame_count_item(video: dict, frame_count: int) -> dict:
         return item(label, False, "動画の長さが不明です")
     expected = video["duration_sec"] * OUTPUT_FPS
     ok = abs(frame_count - expected) <= MAX_FRAME_GAP_SEC * OUTPUT_FPS
-    return item(label, ok, str(frame_count) + " / 想定 " + str(round(expected)) + "フレーム")
+    return quality_item(label, ok, str(frame_count) + " / 想定 " + str(round(expected)) + "フレーム", video["role"])
 
 #検出コマの割合
 def face_rate_item(video: dict, df: pd.DataFrame) -> dict:
     rate = (df["success"].astype(str) == "True").mean() if len(df) else 0.0
     detail = f"{rate:.1%}(基準 {MIN_FACE_RATE:.0%}以上)"
-    return item(ROLE_LABELS[video["role"]] + "の顔検出率", rate >= MIN_FACE_RATE, detail)
+    return quality_item(ROLE_LABELS[video["role"]] + "の顔検出率", rate >= MIN_FACE_RATE, detail, video["role"])
 
 def csv_items(video: dict, csv_path: Path) -> list[dict]:
     if not csv_path.exists():
@@ -102,7 +106,7 @@ def check_overall(session_id: str) -> list[dict]:
         items.append(item("話し手と聞き手の長さの差", False, "動画の長さが不明です"))
     else:
         gap = abs(durations["speaker"] - durations["listener"])
-        items.append(item("話し手と聞き手の長さの差", gap <= MAX_DURATION_GAP_SEC, f"{gap:.2f}秒(基準 {MAX_DURATION_GAP_SEC}秒以内)"))
+        items.append(quality_item("話し手と聞き手の長さの差", gap <= MAX_DURATION_GAP_SEC, f"{gap:.2f}秒(基準 {MAX_DURATION_GAP_SEC}秒以内)"))
     return items
 
 #各処理の状態を確認

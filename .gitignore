@@ -2,10 +2,16 @@
 data/
 docs/
 
+#トークンとか
+.env
+
 #自動で作られるファイル
 models/whisper/
 models/l2cs/
 models/bisenet/
+models/qwen3-vl-8b-instruct/
+models/qwen3.5-9b/
+
 __pycache__/
 *.pyc
 .DS_Store

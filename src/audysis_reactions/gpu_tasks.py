@@ -33,11 +33,16 @@ def clips_task() -> GpuTask:
     from audysis_reactions import clips
     return GpuTask(clips.load_models, clips.run_clips, clips.output_path, clips.unload_models)
 
+
+def actions_task() -> GpuTask:
+    from audysis_reactions import actions
+    return GpuTask(actions.load_models, actions.run_actions, actions.output_path, actions.unload_models)
+
 GPU_TASKS: dict[str, GpuTask | None] = {
     "gaze": gaze_task(),
     "motion": motion_task(),
     "background": background_task(),
     "clips": clips_task(),
-    "actions": None,
+    "actions": actions_task(),
     "labels": None,
 }

@@ -23,6 +23,7 @@ def get_ffmpeg_version() -> str | None:
 
 #処理を行った時の設定
 def get_settings() -> dict:
+    from audysis_reactions import actions
     return {
         "recorded_at": now(),
         "convert": {
@@ -137,6 +138,19 @@ def get_settings() -> dict:
             "mask_dilate": background.MASK_DILATE,
             "mask_erode": background.MASK_ERODE,
             "color_bgr": background.BACKGROUND_COLOR,
+        },
+        "actions": {
+            "transformers": version("transformers"),
+            "model": actions.QWEN_DIR,
+            "quantization": "4bit nf4",
+            "max_new_tokens": actions.MAX_NEW_TOKENS,
+            "image_fps": actions.IMAGE_FPS,
+            "image_pixels": actions.IMAGE_PIXELS,
+            "table_fps": actions.TABLE_FPS,
+            "table_columns": actions.TABLE_COLUMNS,
+            "blendshape_count": actions.BLENDSHAPE_COUNT,
+            "parts": actions.PARTS,
+            "actions_extra": "背景除去に失敗したクリップは元のクリップ動画で判定",
         },
         "transcript": {
             "faster_whisper": version("faster-whisper"),

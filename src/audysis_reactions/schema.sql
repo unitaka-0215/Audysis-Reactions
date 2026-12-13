@@ -167,6 +167,7 @@ INSERT INTO stage_flows (from_stage_id, from_role, to_stage_id) VALUES
     ('gaze', NULL, 'labels'),
     ('gaze', NULL, 'motion'),
     ('motion', NULL, 'labels'),
+    ('motion', NULL, 'actions'),
     ('actions', NULL, 'labels'),
     ('labels', NULL, 'review'),
     ('review', NULL, 'dataset');

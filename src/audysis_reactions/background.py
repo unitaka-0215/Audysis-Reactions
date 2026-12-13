@@ -1,5 +1,6 @@
 import shutil
 import subprocess
+import traceback
 from pathlib import Path
 import cv2
 import numpy as np
@@ -29,7 +30,7 @@ MIN_VISIBILITY = 0.5
 
 BACKGROUND_COLOR = (0, 255, 0)
 
-BACKGROUND_COLUMNS = ["clip_id", "anchor_offset", "background_path"]
+BACKGROUND_COLUMNS = ["clip_id", "anchor_offset", "background_path", "error"]
 
 SNAPSHOT_COUNT = 3
 
@@ -192,10 +193,15 @@ def run_background(models: dict, target: dict, progress):
         for i, clip in enumerate(clip_table):
             records = features[features["frame"].between(clip["start_frame"], clip["end_frame"])].to_dict("records")
             path = clip_root / (clip["clip_id"] + ".mp4")
-            anchor, snapshot = remove_clip_background(models, clips_dir / clip["clip_path"], records, path)
-            snapshots.append(snapshot)
-            rows.append({"clip_id": clip["clip_id"], "anchor_offset": anchor,
-                         "background_path": path.relative_to(output_dir).as_posix()})
+            try:
+                anchor, snapshot = remove_clip_background(models, clips_dir / clip["clip_path"], records, path)
+            except Exception as error:
+                traceback.print_exc()
+                rows.append({"clip_id": clip["clip_id"], "error": str(error)})
+            else:
+                snapshots.append(snapshot)
+                rows.append({"clip_id": clip["clip_id"], "anchor_offset": anchor,
+                             "background_path": path.relative_to(output_dir).as_posix()})
             progress(i + 1, len(clip_table))
 
     with write_output(background_output_path(video_name, output_dir)) as temp_path:

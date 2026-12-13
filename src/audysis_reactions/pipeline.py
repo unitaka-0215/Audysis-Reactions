@@ -23,7 +23,8 @@ def get_ffmpeg_version() -> str | None:
 
 #処理を行った時の設定
 def get_settings() -> dict:
-    from audysis_reactions import actions
+    from audysis_reactions import actions, labels
+    definitions = labels.load_definitions()
     return {
         "recorded_at": now(),
         "convert": {
@@ -151,6 +152,17 @@ def get_settings() -> dict:
             "blendshape_count": actions.BLENDSHAPE_COUNT,
             "parts": actions.PARTS,
             "actions_extra": "背景除去に失敗したクリップは元のクリップ動画で判定",
+        },
+        "labels": {
+            "model": labels.QWEN_DIR,
+            "quantization": "4bit nf4",
+            "thinking": False,
+            "max_new_tokens": labels.MAX_NEW_TOKENS,
+            "inputs": "actionsの観察結果・書き起こし・定義書(動作値は使わない)",
+            "speech_before_sec": labels.SPEECH_BEFORE_SEC,
+            "definitions": {"path": labels.DEFINITIONS_PATH.as_posix(), "version": definitions["version"],
+                            "sha256": definitions["sha256"]},
+            "labels_extra": "actions_extraのクリップ",
         },
         "transcript": {
             "faster_whisper": version("faster-whisper"),

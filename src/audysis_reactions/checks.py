@@ -1,8 +1,11 @@
+import json
 import traceback
 from collections.abc import Callable
 from pathlib import Path
 import pandas as pd
-from audysis_reactions.pipeline import video_paths
+from audysis_reactions import actions, labels
+from audysis_reactions.listener_gaze import gaze_output_path
+from audysis_reactions.pipeline import video_paths, text_path
 from audysis_reactions.session import open_db, session_dir, session_videos, session_stage_list, record_check, release_hold
 from audysis_reactions.session import CPU_STAGES, LATE_CPU_STAGES, ROLE_LABELS
 
@@ -11,6 +14,14 @@ MIN_FACE_RATE = 0.9
 MAX_FRAME_GAP_SEC = 1.0
 MAX_DURATION_GAP_SEC = 1.0
 OUTPUT_FPS = 30
+MAX_GAZE_MISSING_RATE = 0.3
+MAX_BLENDSHAPE_MISSING_RATE = 0.1
+MAX_OCCLUDED_RATE = 0.3
+
+PART_LABELS = {
+    "eye_right": "右目", "eye_left": "左目", "brow_right": "右眉", "brow_left": "左眉", "nose": "鼻",
+    "mouth": "口", "cheek_right": "右頬", "cheek_left": "左頬", "chin": "顎",
+}
 
 UNCHECKED_STAGES = {"review", "dataset"}
 
@@ -66,14 +77,110 @@ def face_rate_item(video: dict, df: pd.DataFrame) -> dict:
     detail = f"{rate:.1%}(基準 {MIN_FACE_RATE:.0%}以上)"
     return quality_item(ROLE_LABELS[video["role"]] + "の顔検出率", rate >= MIN_FACE_RATE, detail, video["role"])
 
-def csv_items(video: dict, csv_path: Path) -> list[dict]:
+def detected(df: pd.DataFrame) -> pd.Series:
+    return df["success"].astype(str) == "True"
+
+#視線の欠損割合
+def gaze_missing_item(video: dict, df: pd.DataFrame) -> dict:
+    label = ROLE_LABELS[video["role"]] + "の視線の欠損率"
+    if "gaze_yaw" not in df.columns:
+        return quality_item(label, False, "視線の列がありません", video["role"])
+    faces = detected(df)
+    if not faces.any():
+        return quality_item(label, False, "顔を検出できたコマがありません", video["role"])
+    rate = df.loc[faces, "gaze_yaw"].isna().mean()
+    detail = f"{rate:.1%}(顔検出コマ中・基準 {MAX_GAZE_MISSING_RATE:.0%}以下)"
+    return quality_item(label, rate <= MAX_GAZE_MISSING_RATE, detail, video["role"])
+
+#表情の欠損割合
+def blendshape_missing_item(video: dict, df: pd.DataFrame) -> dict:
+    label = ROLE_LABELS[video["role"]] + "の表情(blendshape)の欠損率"
+    columns = [col for col in df.columns if col.startswith("bs_")]
+    if not columns:
+        return quality_item(label, False, "blendshapeの列がありません", video["role"])
+    rate = df[columns].isna().all(axis = 1).mean() if len(df) else 1.0
+    detail = f"{rate:.1%}(全コマ中・基準 {MAX_BLENDSHAPE_MISSING_RATE:.0%}以下)"
+    return quality_item(label, rate <= MAX_BLENDSHAPE_MISSING_RATE, detail, video["role"])
+
+#隠れた部位の割合
+def occlusion_item(video: dict, df: pd.DataFrame) -> dict:
+    label = ROLE_LABELS[video["role"]] + "の隠れた部位の割合"
+    rates = {}
+    for part, part_label in PART_LABELS.items():
+        col = part + "_occluded"
+        if col in df.columns:
+            judged = df[col].dropna().astype(str)
+            if len(judged):
+                rates[part_label] = (judged == "True").mean()
+    if not rates:
+        return quality_item(label, False, "隠れ判定の値がありません", video["role"])
+    shown = sorted(((rate, name) for name, rate in rates.items() if rate > 0), reverse = True)
+    parts = "・".join(f"{name} {rate:.1%}" for rate, name in shown) or "隠れなし"
+    detail = parts + f"(基準 各{MAX_OCCLUDED_RATE:.0%}以下)"
+    return quality_item(label, max(rates.values()) <= MAX_OCCLUDED_RATE, detail, video["role"])
+
+#文字起こしの出力
+def transcript_item(session_name: str, video: dict) -> dict:
+    label = "文字起こしの出力"
+    path = text_path(session_name, video["original_name"])
+    if not path.exists():
+        return item(label, False, "ファイルがありません")
+    df = pd.read_csv(path)
+    texts = df["text"].dropna().astype(str).str.strip() if "text" in df.columns else pd.Series(dtype = str)
+    texts = texts[texts != ""]
+    chars = int(texts.str.len().sum())
+    detail = f"{len(texts)}区間・{chars}文字"
+    if chars:
+        detail += "(先頭: " + texts.iloc[0][:30] + ")"
+    return quality_item(label, chars > 0, detail, video["role"])
+
+def csv_items(session_name: str, video: dict, csv_path: Path) -> list[dict]:
     if not csv_path.exists():
         return [item(ROLE_LABELS[video["role"]] + "の解析CSV", False, "ファイルがありません")]
-    df = pd.read_csv(csv_path, usecols = ["success"])
-    items = [frame_count_item(video, len(df))]
-    if video["role"] == "listener":
-        items.append(face_rate_item(video, df))
+    df = pd.read_csv(csv_path)
+    items = [frame_count_item(video, len(df)), face_rate_item(video, df)]
+    if video["role"] == "speaker":
+        items += [gaze_missing_item(video, df), occlusion_item(video, df), transcript_item(session_name, video)]
+    else:
+        items.append(blendshape_missing_item(video, df))
     return items
+
+def listener_gaze_items(session_name: str, videos: list[dict]) -> list[dict]:
+    for video in videos:
+        if video["role"] != "listener":
+            continue
+        path = gaze_output_path(video["original_name"], session_dir(session_name) / "listener" / "gaze")
+        if not path.exists():
+            return []
+        df = pd.read_csv(path)
+        return [gaze_missing_item(video, df), occlusion_item(video, df)]
+    return []
+
+def error_detail(errors: list[str], total: int) -> str:
+    detail = f"{len(errors)} / {total}クリップ"
+    if errors:
+        detail += "(例: " + str(errors[0])[:60] + ")"
+    return detail
+
+#動作観察のエラー数
+def actions_error_item(target: dict) -> dict | None:
+    path = actions.output_path(target)
+    if not path.exists():
+        return None
+    data = json.loads(path.read_text(encoding = "utf-8"))
+    results = data.get("actions", []) + data.get("actions_extra", [])
+    errors = [result["error"] for result in results if result.get("error")]
+    return quality_item("動作観察のエラー件数", not errors, error_detail(errors, len(results)), "listener")
+
+#分類のエラー数
+def labels_error_item(target: dict) -> dict | None:
+    path = labels.output_path(target)
+    if not path.exists():
+        return None
+    df = pd.read_csv(path)
+    failed = df[df["kind"] == "error"].drop_duplicates("clip_id")
+    errors = failed["error"].fillna("").tolist()
+    return quality_item("分類のエラー件数", not errors, error_detail(errors, df["clip_id"].nunique()))
 
 #CPU処理の確認
 def check_cpu(session_id: str) -> list[dict]:
@@ -86,20 +193,25 @@ def check_cpu(session_id: str) -> list[dict]:
     for video in videos:
         _, _, fps_path, csv_path = video_paths(session["name"], video["role"], video["original_name"])
         items.append(item(ROLE_LABELS[video["role"]] + "の30fps動画", fps_path.exists(), "" if fps_path.exists() else "ファイルがありません"))
-        items += csv_items(video, csv_path)
+        items += csv_items(session["name"], video, csv_path)
     return items
 
 def check_gpu(session_id: str) -> list[dict]:
-    session, _, stages = load_session(session_id)
-    return [
+    session, videos, stages = load_session(session_id)
+    items = [
         stage_item(session["name"], stage, True) for stage in stages
-        if stage["device"] == "gpu" or stage["stage_id"] in LATE_CPU_STAGES
+        if stage["status"] != "skipped" and (stage["device"] == "gpu" or stage["stage_id"] in LATE_CPU_STAGES)
     ]
+    target = {"session_id": session_id, "session_name": session["name"]}
+    extra = [] if any(s["stage_id"] == "labels" and s["status"] == "skipped" for s in stages) else [
+        actions_error_item(target), labels_error_item(target)]
+    return items + listener_gaze_items(session["name"], videos) + [entry for entry in extra if entry]
 
 #処理全体の結果確認
 def check_overall(session_id: str) -> list[dict]:
     session, videos, stages = load_session(session_id)
-    items = [stage_item(session["name"], stage, False) for stage in stages if stage["stage_id"] not in UNCHECKED_STAGES]
+    items = [stage_item(session["name"], stage, False) for stage in stages
+             if stage["stage_id"] not in UNCHECKED_STAGES and stage["status"] != "skipped"]
 
     durations = {video["role"]: video["duration_sec"] for video in videos}
     if None in durations.values() or len(durations) < 2:

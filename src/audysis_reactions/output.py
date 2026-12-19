@@ -1,3 +1,5 @@
+import hashlib
+import json
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -14,3 +16,26 @@ def write_output(path: Path) -> Iterator[Path]:
         temp_path.unlink(missing_ok = True)
         raise
     temp_path.replace(path)
+
+
+class ClipCheckpoint:
+    """同じジョブで入力が変わっていない場合だけ、完了済みのクリップを再利用する。"""
+    def __init__(self, output: Path, target: dict, sources: list[Path]):
+        self.path = output.with_suffix(".partial.json")
+        self.key = [target.get("queue_id"), *[hashlib.sha256(p.read_bytes()).hexdigest() for p in sources]]
+        self.items = {}
+        if self.key[0] and self.path.is_file():
+            try:
+                data = json.loads(self.path.read_text(encoding = "utf-8"))
+                if isinstance(data, dict) and data.get("key") == self.key and isinstance(data.get("items"), dict):
+                    self.items = data["items"]
+            except (ValueError, OSError):
+                pass
+
+    def save(self, key: str, value):
+        self.items[key] = value
+        with write_output(self.path) as temp:
+            temp.write_text(json.dumps({"key": self.key, "items": self.items}, ensure_ascii = False), encoding = "utf-8")
+
+    def finish(self):
+        self.path.unlink(missing_ok = True)

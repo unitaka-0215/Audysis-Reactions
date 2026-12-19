@@ -1,4 +1,5 @@
 import json
+import math
 import traceback
 from pathlib import Path
 import cv2
@@ -7,7 +8,8 @@ import pandas as pd
 import torch
 from PIL import Image
 from audysis_reactions import background, clips, motion
-from audysis_reactions.output import write_output
+from audysis_reactions.gpu_runner import generate_tokens, register_attention
+from audysis_reactions.output import ClipCheckpoint, write_output
 from audysis_reactions.session import find_session_video, session_dir, locked_db
 from audysis_reactions.video import BLENDSHAPE_COLUMNS
 
@@ -15,7 +17,7 @@ ACTIONS_DEVICE = "cuda"
 FPS = 30
 
 QWEN_DIR = "models/qwen3-vl-8b-instruct"
-MAX_NEW_TOKENS = 1024
+MAX_NEW_TOKENS = None  #もとは1024
 
 IMAGE_FPS = 5
 TABLE_FPS = 10
@@ -27,7 +29,7 @@ PARTS = {"head": "頭", "face": "顔", "gaze": "視線", "body": "体", "hands":
 TABLE_COLUMNS = ["pitch", "yaw", "roll", "gaze_yaw", "gaze_pitch", "origin_x", "origin_y", "depth", "breath_phase"]
 
 ANSWER_FORMAT = {
-    part: [{"motion": "動きの名前", "count": 1, "times": [{"start": 0.0, "end": 0.0}]}] for part in PARTS
+    part: [{"motion": "動きの名前", "times": [[0.0, 0.0]]}] for part in PARTS
 }
 
 #動作判定のプロンプト
@@ -43,9 +45,9 @@ bs_で始まる列は表情の強さ(0〜1)です。
 
 PROMPT_QUESTION = """画像と数値をもとに、頭・顔・視線・体・手の部位ごとに、どう動いたかを答えてください。
 - motionは「うなずき」「首をかしげる」「笑う」「まばたき」「視線をそらす」「前かがみになる」「手を口元に当てる」のような短い日本語にしてください。
-- 同じ動きを繰り返したときは1つにまとめ、countに回数、timesに1回ごとの開始・終了の秒を書いてください。
+- 同じ動きは部位ごとに1つのmotionにまとめ、timesには実際に動いた区間だけを[開始秒,終了秒]で並べてください。持続中の状態を各コマで数えないでください。
 - 画像と数値で確かめられた動きだけを書き、動きのない部位は空の配列にしてください。
-- 次の形式のJSONだけを答えてください。
+- 次の形式のJSONだけを、改行や字下げ、空白を入れずに1行で答えてください。
 {format}"""
 
 SOURCES = {
@@ -67,7 +69,8 @@ def load_models() -> dict:
     quantization = BitsAndBytesConfig(load_in_4bit = True, bnb_4bit_quant_type = "nf4",
                                       bnb_4bit_compute_dtype = torch.bfloat16)
     model = Qwen3VLForConditionalGeneration.from_pretrained(
-        QWEN_DIR, dtype = torch.bfloat16, quantization_config = quantization, device_map = ACTIONS_DEVICE)
+        QWEN_DIR, dtype = torch.bfloat16, quantization_config = quantization, device_map = ACTIONS_DEVICE,
+        use_kernels = False, attn_implementation = register_attention())
     return {"model": model.eval(), "processor": AutoProcessor.from_pretrained(QWEN_DIR)}
 
 def unload_models(models: dict):
@@ -119,25 +122,29 @@ def build_messages(frames: list[np.ndarray], table: pd.DataFrame, seconds: np.nd
         content.append({"type": "image", "image": to_image(frames[index])})
     content.append({"type": "text", "text": PROMPT_TABLE.format(table = motion_text(table, seconds))})
     content.append({"type": "text", "text": PROMPT_QUESTION.format(
-        format = json.dumps(ANSWER_FORMAT, ensure_ascii = False))})
+        format = json.dumps(ANSWER_FORMAT, ensure_ascii = False, separators = (",", ":")))})
     return [{"role": "user", "content": content}]
 
 def ask_model(models: dict, messages: list[dict]) -> str:
     model, processor = models["model"], models["processor"]
     inputs = processor.apply_chat_template(messages, tokenize = True, add_generation_prompt = True,
                                            return_dict = True, return_tensors = "pt").to(model.device)
-    with torch.inference_mode():
-        output = model.generate(**inputs, max_new_tokens = MAX_NEW_TOKENS, do_sample = False)
-    answer = output[0][inputs["input_ids"].shape[1]:]
-    return processor.decode(answer, skip_special_tokens = True)
+    max_new_tokens = MAX_NEW_TOKENS
+    if max_new_tokens is None:
+        max_new_tokens = model.config.text_config.max_position_embeddings - inputs["input_ids"].shape[1]
+    answer = generate_tokens(model, inputs, max_new_tokens, "actions")
+    return processor.decode(answer[0], skip_special_tokens = True)
 
 
 #回答の形式を揃える
 def parse_answer(text: str) -> dict:
-    start, end = text.find("{"), text.rfind("}")
-    if start < 0 or end < start:
-        raise ValueError("回答にJSONがありません")
-    return json.loads(text[start:end + 1])
+    text = text.strip()
+    if text.startswith("```") and text.endswith("```"):
+        text = text[3:-3].removeprefix("json").strip()
+    answer = json.loads(text)
+    if not isinstance(answer, dict):
+        raise ValueError("回答はJSONオブジェクトである必要があります")
+    return answer
 
 def to_ms(value, start_ms: int, duration_ms: int) -> int | None:
     try:
@@ -151,9 +158,13 @@ def to_event(event: dict, start_ms: int, duration_ms: int) -> dict | None:
         return None
     times = []
     for time in event.get("times") or []:
-        if not isinstance(time, dict):
+        if isinstance(time, (list, tuple)) and time:
+            begin, finish = time[0], time[1] if len(time) > 1 else None
+        elif isinstance(time, dict):
+            begin, finish = time.get("start"), time.get("end")
+        else:
             continue
-        begin, finish = to_ms(time.get("start"), start_ms, duration_ms), to_ms(time.get("end"), start_ms, duration_ms)
+        begin, finish = to_ms(begin, start_ms, duration_ms), to_ms(finish, start_ms, duration_ms)
         if begin is not None:
             times.append({"start_ms": begin, "end_ms": max(finish if finish is not None else begin, begin)})
     try:
@@ -165,8 +176,26 @@ def to_event(event: dict, start_ms: int, duration_ms: int) -> dict | None:
 def to_parts(answer: dict, start_ms: int, duration_ms: int) -> dict:
     parts = {}
     for part in PARTS:
-        events = answer.get(part) or []
-        parts[part] = [e for e in (to_event(event, start_ms, duration_ms) for event in events) if e]
+        events = answer.get(part)
+        if not isinstance(events, list):
+            raise ValueError(f"{part}の動作一覧がありません")
+        grouped = {}
+        for event in events:
+            if not isinstance(event, dict) or not isinstance(event.get("motion"), str):
+                raise ValueError(f"{part}の動作が不正です")
+            times = event.get("times")
+            if not isinstance(times, list) or not times or any(
+                not isinstance(pair, list) or len(pair) != 2
+                or not all(type(v) in (int, float) and math.isfinite(v) for v in pair)
+                or pair[0] > pair[1] for pair in times
+            ):
+                raise ValueError(f"{part}の動作時刻が不正です")
+            item = to_event(event, start_ms, duration_ms)
+            if not item:
+                raise ValueError(f"{part}の動作名が空です")
+            grouped.setdefault(item["motion"], []).extend(item["times"])
+        parts[part] = [{"motion": name, "count": len(times), "times": times}
+                       for name, times in grouped.items()]
     return parts
 
 
@@ -182,9 +211,18 @@ def judge_clip(models: dict, clip: dict, video_path: Path, table: pd.DataFrame, 
         if len(frames) != len(table):
             raise ValueError(video_path.name + "とmotion表のコマ数が合いません")
         seconds = (table["timestamp_ms"].to_numpy(dtype = float) - clip["start_ms"]) / 1000
-        text = ask_model(models, build_messages(frames, table, seconds, source))
-        result["answer"] = text
-        result["parts"] = to_parts(parse_answer(text), int(clip["start_ms"]), int(clip["end_ms"] - clip["start_ms"]))
+        messages = build_messages(frames, table, seconds, source)
+        for attempt in range(2):
+            text = ask_model(models, messages)
+            result["answer"] = text
+            try:
+                result["parts"] = to_parts(parse_answer(text), result["start_ms"], result["end_ms"] - result["start_ms"])
+                break
+            except ValueError:
+                if attempt:
+                    raise
+                messages[0]["content"].append({"type": "text", "text":
+                    "再回答。全5部位を含む完全なJSONのみ。各timesは開始秒と終了秒の数値のペアの配列にしてください。"})
     except Exception as error:
         traceback.print_exc()
         result["error"] = str(error)
@@ -214,18 +252,26 @@ def run_actions(models: dict, target: dict, progress):
     clip_table = pd.read_csv(clips.output_path(target)).to_dict("records")
     motion_table = pd.read_csv(motion.output_path(target))
     backgrounds = background_videos(target)
+    checkpoint = ClipCheckpoint(output_path(target), target, [Path(__file__), clips.output_path(target), motion.output_path(target)])
 
     results = {"actions": [], "actions_extra": []}
     progress(0, len(clip_table))
     for i, clip in enumerate(clip_table):
         table = motion_table[motion_table["frame"].between(clip["start_frame"], clip["end_frame"])].reset_index(drop = True)
-        if clip["clip_id"] in backgrounds:
-            results["actions"].append(judge_clip(models, clip, backgrounds[clip["clip_id"]], table, "background"))
-        else:
-            results["actions_extra"].append(judge_clip(models, clip, clips_dir / clip["clip_path"], table, "clip"))
+        video = backgrounds.get(clip["clip_id"])
+        group, source = ("actions", "background") if video else ("actions_extra", "clip")
+        video = video or clips_dir / clip["clip_path"]
+        key = f"{clip['clip_id']}:{source}:{video.stat().st_mtime_ns}" if video.is_file() else None
+        result = checkpoint.items.get(key)
+        if result is None:
+            result = judge_clip(models, clip, video, table, source)
+            if key and "error" not in result:
+                checkpoint.save(key, result)
+        results[group].append(result)
         progress(i + 1, len(clip_table))
 
     record_judged(results["actions"] + results["actions_extra"])
     output = {"video": video_name, "model": QWEN_DIR, "parts": PARTS, **results}
     with write_output(output_path(target)) as temp_path:
         temp_path.write_text(json.dumps(output, ensure_ascii = False, indent = 2), encoding = "utf-8")
+    checkpoint.finish()

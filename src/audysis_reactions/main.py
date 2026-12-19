@@ -1,5 +1,6 @@
 
 import shutil
+import time
 import traceback
 import uuid
 from fastapi import FastAPI, UploadFile, HTTPException, Query
@@ -7,6 +8,7 @@ from pydantic import BaseModel
 from pathlib import Path
 from audysis_reactions.session import init_db, register_session, queue_session, get_session_status, list_session_ids
 from audysis_reactions.session import list_waiting_sessions, reset_all, has_active_sessions, pair_videos
+from audysis_reactions.session import stop_all_queues, has_processing
 from audysis_reactions.session import worker_alive, reset_interrupted_stages, requeue_session, set_excluded
 from audysis_reactions.session import list_participants, create_participant, assign_participant
 from audysis_reactions.session import UPLOAD_TMP_DIR, ROLE_LABELS, CPU_STAGES
@@ -17,6 +19,7 @@ app = FastAPI()
 init_db()
 
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v"}
+RESET_WAIT_SEC = 30
 
 def list_videos(folder: Path) -> list[Path]:
     return sorted(path for path in folder.iterdir() if path.is_file() and path.suffix.lower() in VIDEO_EXTENSIONS)
@@ -86,7 +89,8 @@ def session_states(session_ids: list[str]) -> dict:
         if session is None:
             continue
         for stage in session["stages"]:
-            stage["runnable"] = stage["stage_id"] in CPU_STAGES or GPU_TASKS.get(stage["stage_id"]) is not None
+            stage["runnable"] = stage["status"] != "skipped" and (
+                stage["stage_id"] in CPU_STAGES or GPU_TASKS.get(stage["stage_id"]) is not None)
         sessions.append(session)
     return {"sessions": sessions, "worker_alive": alive}
 
@@ -154,8 +158,15 @@ def update_participant(session_id: str, role: str, request: AssignRequest):
 #セッションの出力を削除する
 @app.post("/api/reset")
 def reset_data():
-    if has_active_sessions():
-        raise HTTPException(status_code = 409, detail = "処理中・処理待ちのセッションがあるためリセットできません")
+    stop_all_queues()
+    deadline = time.monotonic() + RESET_WAIT_SEC
+    while has_processing():
+        if not worker_alive():
+            reset_interrupted_stages()
+            break
+        if time.monotonic() > deadline:
+            raise HTTPException(status_code = 409, detail = "処理を止めています。少し待ってから、もう一度押してください")
+        time.sleep(1)
     reset_all()
     return {"reset": True}
 

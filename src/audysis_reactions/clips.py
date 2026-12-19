@@ -10,7 +10,7 @@ from audysis_reactions.face_parts import face_box, row_points, FACE_BOX_POINTS, 
 from audysis_reactions.output import write_output
 from audysis_reactions.pipeline import video_paths
 from audysis_reactions.session import find_session_video, session_dir, locked_db
-from audysis_reactions.video import BLENDSHAPE_COLUMNS
+from audysis_reactions.video import BLENDSHAPE_COLUMNS, VIDEO_ENCODE_ARGS
 
 FPS = 30
 
@@ -166,7 +166,7 @@ def write_clip(fps_path: Path, start_ms: int, frame_count: int, path: Path):
             "-ss", f"{start_ms / 1000:.3f}",
             "-i", str(fps_path),
             "-frames:v", str(frame_count),
-            "-an", "-c:v", "libx264", "-crf", "18",
+            "-an", *VIDEO_ENCODE_ARGS,
             str(temp_path),
         ]
         subprocess.run(command, check = True)

@@ -37,13 +37,13 @@ class FrameQuality:
         self.prev_landmarks: list[dict] | None = None
 
     def measure(self, frame, landmarks: list[dict] | None, matrix) -> dict:
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        height, width = gray.shape
+        height, width = frame.shape[:2]
         scale = QUALITY_WIDTH / width
-        small = cv2.resize(gray, None, fx = scale, fy = scale, interpolation = cv2.INTER_AREA).astype(np.float32)
+        resized = cv2.resize(frame, None, fx = scale, fy = scale, interpolation = cv2.INTER_AREA)
+        small = cv2.cvtColor(resized, cv2.COLOR_BGR2GRAY).astype(np.float32)
 
         row = {
-            "q_brightness": float(gray.mean()) / 255,
+            "q_brightness": float(small.mean()) / 255,
             "q_sharpness": float(cv2.Laplacian(small, cv2.CV_32F).var()),
             "q_shake": self.shake(small),
         }

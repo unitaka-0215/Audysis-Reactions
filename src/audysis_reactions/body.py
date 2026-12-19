@@ -64,24 +64,31 @@ def create_hand_landmarker():
 def to_pixel(landmark, width: int, height: int) -> dict:
     return {"pixel_x": landmark.x * width, "pixel_y": landmark.y * height, "pixel_z": landmark.z * width}
 
-#上半身と手の検出
+
+#上半身の検出
+def detect_pose(mediapipe_image, pose_landmarker, timestamp, width: int, height: int) -> list[dict] | None:
+    pose_result = pose_landmarker.detect_for_video(mediapipe_image, timestamp)
+    if not pose_result.pose_landmarks:
+        return None
+    return [to_pixel(landmark, width, height) | {"visibility": landmark.visibility}
+            for landmark in pose_result.pose_landmarks[0]]
+
+
+#手の検出
+def detect_hands(mediapipe_image, hand_landmarker, timestamp, width: int, height: int) -> tuple[list[list[dict]], list[str]]:
+    hand_result = hand_landmarker.detect_for_video(mediapipe_image, timestamp)
+    hands = [[to_pixel(landmark, width, height) for landmark in hand] for hand in hand_result.hand_landmarks]
+    labels = [handedness[0].category_name for handedness in hand_result.handedness]
+    return hands, labels
+
 def detect_body(frame, pose_landmarker, hand_landmarker, timestamp) -> tuple[list[dict] | None, dict]:
 
     rgb_image = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
     mediapipe_image = mp.Image(image_format = mp.ImageFormat.SRGB, data = rgb_image)
     height, width = frame.shape[:2]
 
-    pose_result = pose_landmarker.detect_for_video(mediapipe_image, timestamp)
-    pose = None
-    if pose_result.pose_landmarks:
-        pose = []
-        for landmark in pose_result.pose_landmarks[0]:
-            pose.append(to_pixel(landmark, width, height) | {"visibility": landmark.visibility})
-
-    hand_result = hand_landmarker.detect_for_video(mediapipe_image, timestamp)
-    hands = [[to_pixel(landmark, width, height) for landmark in hand] for hand in hand_result.hand_landmarks]
-    labels = [handedness[0].category_name for handedness in hand_result.handedness]
-
+    pose = detect_pose(mediapipe_image, pose_landmarker, timestamp, width, height)
+    hands, labels = detect_hands(mediapipe_image, hand_landmarker, timestamp, width, height)
     return pose, assign_hands(hands, labels, pose)
 
 def wrist_distance(hand: list[dict], pose: list[dict], side: str) -> float:

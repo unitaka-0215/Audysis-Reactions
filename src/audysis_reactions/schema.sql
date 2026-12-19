@@ -12,6 +12,13 @@ CREATE TABLE IF NOT EXISTS sessions (
     updated_at TEXT NOT NULL
 );
 
+-- LLM・VLM処理の切り替え
+CREATE TABLE IF NOT EXISTS session_ai (
+    session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+    enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+    checkpoint_id TEXT
+);
+
 -- 動画
 CREATE TABLE IF NOT EXISTS videos (
     id TEXT PRIMARY KEY,
@@ -128,7 +135,7 @@ CREATE TABLE IF NOT EXISTS processed_frames (
 -- 工程の定義
 INSERT INTO stages (id, label, role, device, version, output_folder, sort_order) VALUES
     ('validate', '動画の検証', 'each', 'cpu', 1, 'input', 1),
-    ('speaker_video', '話し手30Hz逐次解析', 'speaker', 'cpu', 4, 'video', 2),
+    ('speaker_video', '話し手30Hz逐次解析', 'speaker', 'cpu', 5, 'video', 2),
     ('speaker_audio', '音声抽出', 'speaker', 'cpu', 2, 'audio', 3),
     ('transcript', '文字起こし', 'speaker', 'cpu', 1, 'transcript', 4),
     ('listener_video', '聞き手30fps変換', 'listener', 'cpu', 1, 'features', 5),

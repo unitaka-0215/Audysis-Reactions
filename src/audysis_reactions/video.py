@@ -1,7 +1,11 @@
 import sys
 import math
+import queue
 import subprocess
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 import cv2
 import numpy as np
@@ -15,6 +19,10 @@ MODEL_PATH = "models/mediaPipeModels/face_landmarker.task"
 
 SPEED_FRAMES = 2
 HEAD_AXES = ["side", "up", "front", "pos"]
+
+DETECT_WORKERS = 3
+
+READ_AHEAD = 8
 
 #successがFalseのコマでも値を残す列
 KEEP_COLUMNS = ["frame", "timestamp_ms", "success", "source_frame", "source_timestamp_ms"]
@@ -82,6 +90,8 @@ def get_video_info(path: str) -> dict:
     "video_now_time": video_now_time
   }
 
+VIDEO_ENCODE_ARGS = ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "19", "-b:v", "0", "-pix_fmt", "yuv420p"]
+
 def fps_output_path(path: str | Path, output_dir: Path) -> Path:
   return output_dir / (Path(path).stem + "-30fps.mp4")
 
@@ -93,11 +103,10 @@ def convert_30fps(path: str | Path, output_dir: Path) -> Path:
 
   with write_output(output_path) as temp_path:
     command = [
-      "ffmpeg", "-y",
+      "ffmpeg", "-y", "-v", "error",
       "-i", str(input_path),
       "-vf", "fps=30",
-      "-c:v", "libx264",
-      "-crf", "18",
+      *VIDEO_ENCODE_ARGS,
       "-c:a", "copy",
       str(temp_path)
     ]
@@ -248,9 +257,34 @@ def add_speeds(df: pd.DataFrame, columns: dict[str, str] | None = None) -> pd.Da
   return pd.concat([df, pd.DataFrame(speeds)], axis = 1)
 
 #各フレームに分け、CSV出力をする
+def read_frames(cap) -> Iterator[tuple]:
+  frames = queue.Queue(READ_AHEAD)
+  stop = threading.Event()
+
+  def read():
+    while not stop.is_set():
+      ret, frame = cap.read()
+      frames.put((frame, cap.get(cv2.CAP_PROP_POS_MSEC)) if ret else None)
+      if not ret:
+        return
+
+  thread = threading.Thread(target = read, daemon = True)
+  thread.start()
+  try:
+    while (item := frames.get()) is not None:
+      yield item
+  finally:
+    stop.set()
+    while thread.is_alive():
+      try:
+        frames.get(timeout = 0.1)
+      except queue.Empty:
+        pass
+
+
 def extract_timeseries(path:str) -> pd.DataFrame:
-  from audysis_reactions.body import create_pose_landmarker, create_hand_landmarker, detect_body, body_features
-  from audysis_reactions.body import BODY_SPEED_COLUMNS
+  from audysis_reactions.body import create_pose_landmarker, create_hand_landmarker, detect_pose, detect_hands
+  from audysis_reactions.body import assign_hands, body_features, BODY_SPEED_COLUMNS
 
   cap = cv2.VideoCapture(path)
   if cap.isOpened() == False:
@@ -267,30 +301,35 @@ def extract_timeseries(path:str) -> pd.DataFrame:
     face_height_depth_values.append(value)
     return calc_mode(face_height_depth_values)
 
-  with create_landmarker(blendshapes = True) as landmarker, create_pose_landmarker() as pose_landmarker, \
-      create_hand_landmarker() as hand_landmarker:
-    while True:
-      ret, frame = cap.read()
-      if not ret:
-        break
+  try:
+    with create_landmarker(blendshapes = True) as landmarker, create_pose_landmarker() as pose_landmarker, \
+        create_hand_landmarker() as hand_landmarker, ThreadPoolExecutor(DETECT_WORKERS) as pool, \
+        closing(read_frames(cap)) as frames:
+      for frame, _ in frames:
+        timestamp = int((frame_index - 1) * 1000 / fps)
+        video_height, video_width = frame.shape[:2]
+        image = mp.Image(image_format = mp.ImageFormat.SRGB, data = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+        face_job = pool.submit(landmarker.detect_for_video, image, timestamp)
+        pose_job = pool.submit(detect_pose, image, pose_landmarker, timestamp, video_width, video_height)
+        hand_job = pool.submit(detect_hands, image, hand_landmarker, timestamp, video_width, video_height)
 
-      timestamp = int((frame_index - 1) * 1000 / fps)
-      result = run_face_landmarker(frame, landmarker, timestamp)
-      landmarks, matrix = face_from_result(result, frame)
-      row = {"frame": frame_index, "timestamp_ms": timestamp, "success": landmarks is not None}
+        result = face_job.result()
+        landmarks, matrix = face_from_result(result, frame)
+        row = {"frame": frame_index, "timestamp_ms": timestamp, "success": landmarks is not None}
 
-      video_height, video_width = frame.shape[:2]
-      row |= frame_features(landmarks, matrix, video_width, video_height, scale_by_all_frames)
-      row |= calc_eye_features(landmarks)
-      row |= blendshape_features(result)
+        row |= frame_features(landmarks, matrix, video_width, video_height, scale_by_all_frames)
+        row |= calc_eye_features(landmarks)
+        row |= blendshape_features(result)
 
-      pose, hands = detect_body(frame, pose_landmarker, hand_landmarker, timestamp)
-      row |= body_features(pose, hands, min(video_width, video_height))
+        pose = pose_job.result()
+        hands, labels = hand_job.result()
+        row |= body_features(pose, assign_hands(hands, labels, pose), min(video_width, video_height))
 
-      frame_index += 1
-      rows.append(row)
+        frame_index += 1
+        rows.append(row)
+  finally:
+    cap.release()
 
-  cap.release()
   df = pd.DataFrame(rows)
   return add_speeds(df, speed_columns() | BODY_SPEED_COLUMNS)
 

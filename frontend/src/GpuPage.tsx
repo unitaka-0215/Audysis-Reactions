@@ -4,7 +4,7 @@ import StageQueue from './StageQueue'
 import { ROLE_LABELS, STATUS_LABELS, WORKER_STOPPED_MESSAGE, clipsText, deviceQueue, formatSeconds } from './sessionState'
 import type { SessionState, SessionsResponse, StageState } from './sessionState'
 
-const POLL_MS = 1000
+const POLL_MS = 3000
 
 //現在工程と結果の確認
 function isGpuPageStage(stage: StageState): boolean {
@@ -18,6 +18,9 @@ function progressText(stage: StageState, now: number): string {
   if (clips) parts.push(clips)
   if (stage.status === 'processing' && stage.started_at) {
     parts.push(formatSeconds((now - Date.parse(stage.started_at)) / 1000))
+  }
+  if ((stage.status === 'done' || stage.status === 'error') && stage.actual_sec !== null) {
+    parts.push(formatSeconds(stage.actual_sec))
   }
   return parts.join(' · ')
 }
@@ -95,11 +98,13 @@ function GpuPage() {
                   <tr key={stage.stage_id + '/' + stage.role}>
                     <td>
                       {stage.label}
-                      {stage.device === 'gpu' && !stage.runnable && <span className="detail">未実装</span>}
+                      {stage.device === 'gpu' && !stage.runnable && stage.status !== 'skipped' && <span className="detail">未実装</span>}
                     </td>
                     <td>{ROLE_LABELS[stage.role]}</td>
                     <td className={stage.status === 'error' ? 'error' : ''}>
-                      {STATUS_LABELS[stage.status]}
+                      {stage.stage_id === 'review' && stage.status !== 'skipped' && !stage.runnable
+                        ? '未実装'
+                        : STATUS_LABELS[stage.status]}
                       {stage.error && <span className="detail">{stage.error}</span>}
                     </td>
                     <td className="progress">{progressText(stage, now)}</td>

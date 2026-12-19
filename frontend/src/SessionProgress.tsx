@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import PhaseBadge from './PhaseBadge'
 import QualityNotes from './QualityNotes'
 import StageQueue from './StageQueue'
+import { CompletedCpuStages } from './TimeSummary'
 import { ROLE_LABELS, WORKER_STOPPED_MESSAGE, deviceQueue } from './sessionState'
 import type { QueueGroup, Role, SessionState, SessionsResponse } from './sessionState'
 
@@ -16,7 +17,7 @@ type SessionProgressProps = {
   onRunningChange: (running: boolean) => void
 }
 
-const POLL_MS = 300
+const POLL_MS = 1000
 
 //セッションごとの前処理状態
 function SessionProgress({ start, onRunningChange }: SessionProgressProps) {
@@ -32,7 +33,9 @@ function SessionProgress({ start, onRunningChange }: SessionProgressProps) {
   }, [running, onRunningChange])
 
   useEffect(() => {
-    if (!running) return
+    if (!start.session_ids.length) return
+    let cancelled = false
+    let timer: ReturnType<typeof setTimeout>
 
     const query = new URLSearchParams(start.session_ids.map((id) => ['ids', id]))
 
@@ -41,21 +44,33 @@ function SessionProgress({ start, onRunningChange }: SessionProgressProps) {
         const response = await fetch(`/api/sessions?${query}`)
         if (!response.ok) throw new Error(`HTTP ${response.status}`)
         const body: SessionsResponse = await response.json()
+        if (cancelled) return
+        setMessage('')
         setSessions(body.sessions)
         setQueue(deviceQueue(body.sessions, 'cpu'))
         setWorkerAlive(body.worker_alive)
         setNow(Date.now())
         setRunning(body.sessions.some((session) => session.cpu_running))
+        // 前処理の終了後もGPU工程の合間に動作値の表やクリップが作成される。
+        const pending = body.sessions.some((session) =>
+          session.cpu_running || (session.running && session.stages.some((stage) =>
+            stage.device === 'cpu' && stage.runnable && stage.status !== 'done' && stage.status !== 'error',
+          )),
+        )
+        if (!pending) return
       } catch {
+        if (cancelled) return
         setMessage('処理状態を取得できませんでした')
-        setRunning(false)
       }
+      timer = setTimeout(load, POLL_MS)
     }
 
     load()
-    const timer = setInterval(load, POLL_MS)
-    return () => clearInterval(timer)
-  }, [running, start.session_ids])
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  }, [start.session_ids])
 
   return (
     <div className="session-progress">
@@ -119,6 +134,7 @@ function SessionProgress({ start, onRunningChange }: SessionProgressProps) {
               ))}
             </tbody>
           </table>
+          <CompletedCpuStages session={session} />
         </div>
       ))}
     </div>

@@ -316,6 +316,15 @@
   }
 }
 
+#results .time-statistics {
+  width: 100%;
+  overflow-x: auto;
+  table { white-space: nowrap; font-variant-numeric: tabular-nums; }
+  th:not(:first-child), td { text-align: right; }
+  tbody tr:last-child { background: var(--accent-bg); }
+  td:nth-child(4) { font-weight: 600; color: var(--text-h); }
+}
+
 #results,
 #hold {
   display: flex;

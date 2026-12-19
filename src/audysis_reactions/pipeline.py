@@ -1,5 +1,6 @@
 import subprocess
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from importlib.metadata import version
 from pathlib import Path
 from audysis_reactions import video, speaker_stream, speaker_audio, transcript, body, quality, face_parsing, face_parts, gaze
@@ -11,7 +12,7 @@ from audysis_reactions.transcript import process_transcript, transcript_output_p
 from audysis_reactions.video import convert_30fps, extract_timeseries, save_normalize_csv
 from audysis_reactions.video import fps_output_path, normalize_output_path
 from audysis_reactions.session import update_video_status, record_settings, session_dir, now
-from audysis_reactions.session import run_stage, is_stage_current, OUTPUT_FOLDERS
+from audysis_reactions.session import run_stage, is_stage_current, reset_stages, OUTPUT_FOLDERS, GPU_LOCK
 
 
 def get_ffmpeg_version() -> str | None:
@@ -21,17 +22,46 @@ def get_ffmpeg_version() -> str | None:
         return None
     return output.splitlines()[0] if output else None
 
-#処理を行った時の設定
-def get_settings() -> dict:
+def ai_settings() -> dict:
     from audysis_reactions import actions, labels
     definitions = labels.load_definitions()
+    return {
+        "actions": {
+            "transformers": version("transformers"),
+            "model": actions.QWEN_DIR,
+            "quantization": "4bit nf4",
+            "max_new_tokens": actions.MAX_NEW_TOKENS,
+            "image_fps": actions.IMAGE_FPS,
+            "image_pixels": actions.IMAGE_PIXELS,
+            "table_fps": actions.TABLE_FPS,
+            "table_columns": actions.TABLE_COLUMNS,
+            "blendshape_count": actions.BLENDSHAPE_COUNT,
+            "parts": actions.PARTS,
+            "actions_extra": "背景除去に失敗したクリップは元のクリップ動画で判定",
+        },
+        "labels": {
+            "model": labels.QWEN_DIR,
+            "quantization": "4bit nf4",
+            "thinking": False,
+            "max_new_tokens": labels.MAX_NEW_TOKENS,
+            "inputs": "actionsの観察結果・書き起こし・定義書(動作値は使わない)",
+            "speech_before_sec": labels.SPEECH_BEFORE_SEC,
+            "definitions": {"path": labels.DEFINITIONS_PATH.as_posix(), "version": definitions["version"],
+                            "sha256": definitions["sha256"]},
+            "labels_extra": "actions_extraのクリップ",
+        },
+    }
+
+
+#処理を行った時の設定
+def get_settings(ai_enabled: bool = True) -> dict:
     return {
         "recorded_at": now(),
         "convert": {
             "ffmpeg": get_ffmpeg_version(),
             "fps": 30,
-            "video_codec": "libx264",
-            "crf": 18,
+            "video_encode": video.VIDEO_ENCODE_ARGS,
+            "encode_targets": "聞き手30fps変換・話し手30Hz動画・クリップ切出し・背景除去",
             "audio": "copy",
         },
         "mediapipe": {
@@ -71,6 +101,7 @@ def get_settings() -> dict:
             "quality": {
                 "columns": quality.QUALITY_COLUMNS,
                 "measure_width": quality.QUALITY_WIDTH,
+                "measure_frames": speaker_stream.QUALITY_FRAMES,
             },
         },
         "speaker_audio": {
@@ -140,30 +171,7 @@ def get_settings() -> dict:
             "mask_erode": background.MASK_ERODE,
             "color_bgr": background.BACKGROUND_COLOR,
         },
-        "actions": {
-            "transformers": version("transformers"),
-            "model": actions.QWEN_DIR,
-            "quantization": "4bit nf4",
-            "max_new_tokens": actions.MAX_NEW_TOKENS,
-            "image_fps": actions.IMAGE_FPS,
-            "image_pixels": actions.IMAGE_PIXELS,
-            "table_fps": actions.TABLE_FPS,
-            "table_columns": actions.TABLE_COLUMNS,
-            "blendshape_count": actions.BLENDSHAPE_COUNT,
-            "parts": actions.PARTS,
-            "actions_extra": "背景除去に失敗したクリップは元のクリップ動画で判定",
-        },
-        "labels": {
-            "model": labels.QWEN_DIR,
-            "quantization": "4bit nf4",
-            "thinking": False,
-            "max_new_tokens": labels.MAX_NEW_TOKENS,
-            "inputs": "actionsの観察結果・書き起こし・定義書(動作値は使わない)",
-            "speech_before_sec": labels.SPEECH_BEFORE_SEC,
-            "definitions": {"path": labels.DEFINITIONS_PATH.as_posix(), "version": definitions["version"],
-                            "sha256": definitions["sha256"]},
-            "labels_extra": "actions_extraのクリップ",
-        },
+        **(ai_settings() if ai_enabled else {}),
         "transcript": {
             "faster_whisper": version("faster-whisper"),
             "model": transcript.WHISPER_MODEL,
@@ -182,16 +190,21 @@ def video_paths(session_name: str, role: str, video_name: str) -> tuple[Path, Pa
     output_dir = session_dir(session_name) / role / OUTPUT_FOLDERS[role]
     return input_path, output_dir, fps_output_path(input_path, output_dir), normalize_output_path(video_name, output_dir)
 
-#動画の処理状態
-def is_video_current(session_id: str, session_name: str, role: str, video_name: str) -> bool:
+#動画の処理歴を確認する
+def stale_stages(session_id: str, session_name: str, role: str, video_name: str) -> list[str]:
     _, _, fps_path, csv_path = video_paths(session_name, role, video_name)
-    if not is_stage_current(session_id, role + "_video", role, fps_path):
-        return False
     if role == "listener":
-        return is_stage_current(session_id, "features", role, csv_path)
-    return (csv_path.exists()
-            and is_stage_current(session_id, "speaker_audio", role, audio_path(session_name, video_name))
-            and is_stage_current(session_id, "transcript", role, text_path(session_name, video_name)))
+        chain = [("listener_video", fps_path), ("features", csv_path)]
+    else:
+        chain = [("speaker_video", fps_path), ("speaker_audio", audio_path(session_name, video_name)),
+                 ("transcript", text_path(session_name, video_name))]
+    for index, (stage_id, path) in enumerate(chain):
+        current = is_stage_current(session_id, stage_id, role, path)
+        if stage_id == "speaker_video":
+            current = current and csv_path.exists()
+        if not current:
+            return [stage_id for stage_id, _ in chain[index:]]
+    return []
 
 #各種保存先
 def audio_path(session_name: str, video_name: str) -> Path:
@@ -208,9 +221,13 @@ def process_video(session_id: str, session_name: str, role: str, video: dict):
     input_path, output_dir, fps_path, csv_path = video_paths(session_name, role, video_name)
 
     if role == "speaker":
-        update_video_status(video_id, "processing", "30Hzで逐次解析中")
-        task = lambda: process_speaker_video(input_path, video_name, output_dir, fps_path)
-        analyzed = run_stage(session_id, "speaker_video", role, task, fps_path, force = not csv_path.exists())
+        analyzed = False
+        if not csv_path.exists() or not is_stage_current(session_id, "speaker_video", role, fps_path):
+            update_video_status(video_id, "processing", "GPU待ち")
+            with GPU_LOCK:
+                update_video_status(video_id, "processing", "30Hzで逐次解析中")
+                task = lambda: process_speaker_video(input_path, video_name, output_dir, fps_path)
+                analyzed = run_stage(session_id, "speaker_video", role, task, fps_path, force = True)
 
         update_video_status(video_id, "processing", "音声を解析中")
         voice_path = audio_path(session_name, video_name)
@@ -234,22 +251,33 @@ def process_video(session_id: str, session_name: str, role: str, video: dict):
 
     update_video_status(video_id, "done", "完了")
 
-#セッションの前処理
-def preprocess_session(session: dict):
-    videos = session["videos"]
-    current = {
-        role: is_video_current(session["id"], session["name"], role, video["original_name"])
-        for role, video in videos.items()
-    }
-    if not all(current.values()):
-        record_settings(session["id"], get_settings())
 
-    for role, video in videos.items():
-        if current[role]:
-            continue
-        update_video_status(video["id"], "waiting", "待機中")
-        try:
-            process_video(session["id"], session["name"], role, video)
-        except Exception as error:
-            traceback.print_exc()
-            update_video_status(video["id"], "error", "失敗", str(error))
+#工程を待機状態にする
+def prepare_session(session: dict) -> list[str]:
+    stale = {
+        role: stale_stages(session["id"], session["name"], role, video["original_name"])
+        for role, video in session["videos"].items()
+    }
+    roles = [role for role, stage_ids in stale.items() if stage_ids]
+    if roles:
+        record_settings(session["id"], get_settings(session["ai_enabled"]))
+    for role in roles:
+        reset_stages(session["id"], role, stale[role])
+    return roles
+
+
+#各動画の前処理
+def process_role(session: dict, role: str):
+    video = session["videos"][role]
+    update_video_status(video["id"], "waiting", "待機中")
+    try:
+        process_video(session["id"], session["name"], role, video)
+    except Exception as error:
+        traceback.print_exc()
+        update_video_status(video["id"], "error", "失敗", str(error))
+
+def preprocess_session(session: dict, roles: list[str]):
+    if not roles:
+        return
+    with ThreadPoolExecutor(len(roles)) as pool:
+        list(pool.map(lambda role: process_role(session, role), roles))

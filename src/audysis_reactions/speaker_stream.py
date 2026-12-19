@@ -1,20 +1,26 @@
 import math
 import subprocess
 import time
-from collections import Counter, deque
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 import cv2
+import mediapipe as mp
 import pandas as pd
 from audysis_reactions.output import write_output
-from audysis_reactions.video import create_landmarker, detect_face, frame_features, calc_mode, speed_columns
+from audysis_reactions.video import create_landmarker, face_from_result, frame_features, calc_mode, speed_columns
 from audysis_reactions.video import calc_eye_features, save_normalize_csv, SPEED_FRAMES, POINTS, calc_head_angles
-from audysis_reactions.body import create_pose_landmarker, create_hand_landmarker, detect_body, body_features
+from audysis_reactions.video import read_frames, DETECT_WORKERS, VIDEO_ENCODE_ARGS
+from audysis_reactions.body import create_pose_landmarker, create_hand_landmarker, detect_pose, detect_hands, assign_hands
+from audysis_reactions.body import body_features
 from audysis_reactions.body import BODY_SPEED_COLUMNS, BODY_COLUMNS, POSE_POINTS
 from audysis_reactions.quality import FrameQuality, QUALITY_COLUMNS
 from audysis_reactions.face_parsing import create_face_parser, parse_face
 from audysis_reactions.face_parts import OcclusionTracker, landmark_points, hand_arrays, occluded_columns, mask_occluded
 from audysis_reactions.face_parts import is_frontal
 from audysis_reactions.gaze import IrisGaze
+from audysis_reactions.gpu_runner import release_gpu_memory
 
 SAMPLE_HZ = 30
 
@@ -67,8 +73,17 @@ UNSMOOTHED_COLUMNS = {"video_width", "video_height", "eye_right_open", "eye_left
 
 PARSER_DEVICE = "cuda"
 
+QUALITY_FRAMES = 2
+
 TIMING_STEPS = ["face", "body", "quality", "occlusion", "features", "gaze", "total"]
 TIMING_COLUMNS = ["time_" + step + "_ms" for step in TIMING_STEPS]
+
+
+#処理とかかった時間を返す
+def timed(function, *args):
+    start = time.perf_counter()
+    result = function(*args)
+    return result, round((time.perf_counter() - start) * 1000, 3)
 
 
 #前回の計測からの経過記録
@@ -139,7 +154,8 @@ class CalibratedScale:
 
 #30Hzでフレームを取得
 class SpeakerStream:
-    def __init__(self, landmarker, pose_landmarker, hand_landmarker, parser):
+    def __init__(self, landmarker, pose_landmarker, hand_landmarker, parser, pool: ThreadPoolExecutor):
+        self.pool = pool
         self.landmarker = landmarker
         self.pose_landmarker = pose_landmarker
         self.hand_landmarker = hand_landmarker
@@ -188,11 +204,22 @@ class SpeakerStream:
         mark = started
         if fresh:
             timestamp = round(self.tick_ms())
-            landmarks, matrix = detect_face(frame, self.landmarker, timestamp)
-            mark = lap(timing, "face", mark)
-            pose, hands = detect_body(frame, self.pose_landmarker, self.hand_landmarker, timestamp)
-            mark = lap(timing, "body", mark)
-            quality = self.quality.measure(frame, landmarks, matrix)
+            height, width = frame.shape[:2]
+            image = mp.Image(image_format = mp.ImageFormat.SRGB, data = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+            face_job = self.pool.submit(timed, self.landmarker.detect_for_video, image, timestamp)
+            pose_job = self.pool.submit(timed, detect_pose, image, self.pose_landmarker, timestamp, width, height)
+            hand_job = self.pool.submit(timed, detect_hands, image, self.hand_landmarker, timestamp, width, height)
+            face_result, timing["time_face_ms"] = face_job.result()
+            pose, pose_ms = pose_job.result()
+            (hands, labels), hand_ms = hand_job.result()
+            timing["time_body_ms"] = round(pose_ms + hand_ms, 3)
+            landmarks, matrix = face_from_result(face_result, frame)
+            hands = assign_hands(hands, labels, pose)
+            mark = time.perf_counter()
+            if index <= QUALITY_FRAMES:
+                quality = self.quality.measure(frame, landmarks, matrix)
+            else:
+                quality = dict.fromkeys(QUALITY_COLUMNS)
             mark = lap(timing, "quality", mark)
             points = landmark_points(landmarks, SPEAKER_POINTS)
             angles = calc_head_angles(matrix) if matrix is not None else {}
@@ -251,70 +278,80 @@ class SpeakerStream:
                 result[speed_name] = (row[col] - past[col]) / ((row["timestamp_ms"] - past["timestamp_ms"]) / 1000)
         return result
 
+#動画の書き出し
+class AlignedVideoWriter:
+    def __init__(self, input_path: Path, output_path: Path):
+        self.input_path = input_path
+        self.output_path = output_path
+        self.process = None
+
+    def write(self, frame, count: int):
+        if self.process is None:
+            height, width = frame.shape[:2]
+            command = [
+                "ffmpeg", "-y", "-v", "error",
+                "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{width}x{height}", "-r", str(SAMPLE_HZ), "-i", "-",
+                "-i", str(self.input_path),
+                "-map", "0:v", "-map", "1:a?",
+                *VIDEO_ENCODE_ARGS,
+                "-c:a", "copy", "-shortest",
+                str(self.output_path),
+            ]
+            self.process = subprocess.Popen(command, stdin = subprocess.PIPE)
+        data = frame.tobytes()
+        for _ in range(count):
+            self.process.stdin.write(data)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, error_type, error, trace):
+        if self.process is not None:
+            if error_type is not None:
+                self.process.kill()
+            try:
+                self.process.stdin.close()
+            except OSError:
+                pass
+            self.process.wait()
+        if error_type is None and (self.process is None or self.process.returncode != 0):
+            raise RuntimeError("30Hzの動画を作成できませんでした")
+
+def write_rows(writer: AlignedVideoWriter, stream: SpeakerStream, sample) -> list[dict]:
+    source = stream.latest
+    rows = sample()
+    if rows:
+        writer.write(source[2], len(rows))
+    return rows
+
 #フレームごとの特徴量を解析
-def analyze_speaker(path: Path) -> pd.DataFrame:
+def analyze_speaker(path: Path, video_path: Path) -> pd.DataFrame:
     cap = cv2.VideoCapture(str(path))
     if not cap.isOpened():
         raise ValueError("動画を開けませんでした。パスを確認してください。")
 
     rows = []
     parser = create_face_parser(PARSER_DEVICE)
-    with create_landmarker() as landmarker, create_pose_landmarker() as pose_landmarker, \
-            create_hand_landmarker() as hand_landmarker:
-        stream = SpeakerStream(landmarker, pose_landmarker, hand_landmarker, parser)
-        while True:
-            ret, frame = cap.read()
-            if not ret:
-                break
-            rows += stream.receive(frame, cap.get(cv2.CAP_PROP_POS_MSEC))
-        rows += stream.finish()
-    cap.release()
+    try:
+        with write_output(video_path) as temp_path, AlignedVideoWriter(path, temp_path) as writer, \
+                create_landmarker() as landmarker, create_pose_landmarker() as pose_landmarker, \
+                create_hand_landmarker() as hand_landmarker, ThreadPoolExecutor(DETECT_WORKERS) as pool, \
+                closing(read_frames(cap)) as frames:
+            stream = SpeakerStream(landmarker, pose_landmarker, hand_landmarker, parser, pool)
+            for frame, timestamp_ms in frames:
+                rows += write_rows(writer, stream, lambda: stream.receive(frame, timestamp_ms))
+            rows += write_rows(writer, stream, stream.finish)
+            if not rows:
+                raise ValueError("フレームを取り出せませんでした")
+    #使用中のVRAM数を返す
+    finally:
+        cap.release()
+        stream = parser = None
+        release_gpu_memory()
 
-    if not rows:
-        raise ValueError("フレームを取り出せませんでした")
     return pd.DataFrame(rows)
-
-#30Hzの動画を書き出す
-def write_aligned_video(input_path: Path, source_frames: list[int], output_path: Path):
-    counts = Counter(source_frames)
-    cap = cv2.VideoCapture(str(input_path))
-    if not cap.isOpened():
-        raise ValueError("動画を開けませんでした。パスを確認してください。")
-
-    with write_output(output_path) as temp_path:
-        process = None
-        try:
-            index = 0
-            while True:
-                ret, frame = cap.read()
-                if not ret:
-                    break
-                index += 1
-                if process is None:
-                    height, width = frame.shape[:2]
-                    command = [
-                        "ffmpeg", "-y",
-                        "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{width}x{height}", "-r", str(SAMPLE_HZ), "-i", "-",
-                        "-i", str(input_path),
-                        "-map", "0:v", "-map", "1:a?",
-                        "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p",
-                        "-c:a", "copy", "-shortest",
-                        str(temp_path),
-                    ]
-                    process = subprocess.Popen(command, stdin = subprocess.PIPE)
-                for _ in range(counts.get(index, 0)):
-                    process.stdin.write(frame.tobytes())
-        finally:
-            cap.release()
-            if process is not None:
-                process.stdin.close()
-                process.wait()
-
-        if process is None or process.returncode != 0:
-            raise RuntimeError("30Hzの動画を作成できませんでした")
 
 
 def process_speaker_video(input_path: Path, video_name: str, output_dir: Path, video_path: Path):
-    df = analyze_speaker(input_path)
+    df = analyze_speaker(input_path, video_path)
     save_normalize_csv(df, video_name, output_dir, BODY_COLUMNS + QUALITY_COLUMNS + TIMING_COLUMNS)
-    write_aligned_video(input_path, df["source_frame"].tolist(), video_path)

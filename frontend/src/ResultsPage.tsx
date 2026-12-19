@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import CheckTable from './CheckTable'
 import PhaseBadge from './PhaseBadge'
 import QualityNotes from './QualityNotes'
+import { TimeStatistics } from './TimeSummary'
 import ParticipantPicker, { PARTICIPANT_LIST_ID, participantLabel } from './ParticipantPicker'
 import { ROLE_LABELS, WORKER_STOPPED_MESSAGE } from './sessionState'
 import type { Participant, SessionState, SessionsResponse } from './sessionState'
@@ -21,6 +22,7 @@ function SessionResult({ session, participants, onParticipantsChanged }: ResultP
         {session.name}
         <PhaseBadge session={session} />
       </h3>
+      {!session.ai_enabled && <p className="note">動作観察・発話との対応付けはOFFです。設定を変更して再投入すると追加実行できます。</p>}
       {session.halt_reason && <p className="status error">{session.halt_reason}</p>}
       <ul className="video-names">
         {session.videos.map((video) => (
@@ -107,6 +109,8 @@ function ResultsPage() {
         {finished.map((session) => (
           <SessionResult key={session.id} session={session} participants={participants} onParticipantsChanged={loadParticipants} />
         ))}
+
+        <TimeStatistics sessions={[...halted, ...finished]} />
       </div>
       <datalist id={PARTICIPANT_LIST_ID}>
         {participants.map((participant) => (

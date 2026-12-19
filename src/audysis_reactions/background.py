@@ -10,7 +10,7 @@ import torch.nn.functional as F
 from audysis_reactions.face_parts import face_box, row_points, FACE_BOX_POINTS
 from audysis_reactions.output import write_output
 from audysis_reactions.session import find_session_video, session_dir, OUTPUT_FOLDERS
-from audysis_reactions.video import normalize_output_path
+from audysis_reactions.video import normalize_output_path, VIDEO_ENCODE_ARGS
 
 BACKGROUND_DEVICE = "cuda"
 FPS = 30
@@ -144,7 +144,7 @@ def write_video(frames: list[np.ndarray], path: Path):
             "ffmpeg", "-y", "-v", "error",
             "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}", "-r", str(FPS),
             "-i", "-",
-            "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p",
+            *VIDEO_ENCODE_ARGS,
             str(temp_path),
         ]
         subprocess.run(command, input = b"".join(frame.tobytes() for frame in frames), check = True)

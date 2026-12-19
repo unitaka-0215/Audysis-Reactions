@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from sqlite_utils import Database
+from audysis_reactions import config
 from audysis_reactions.output import write_output
 
 #セッションと記録の保存
@@ -105,6 +106,14 @@ CHECK_STEPS = ["cpu", "gpu", "overall"]
 CPU_STAGES = {"speaker_video", "speaker_audio", "transcript", "listener_video", "features"}
 
 LATE_CPU_STAGES = {"motion", "clips"}
+AI_STAGES = {"actions", "labels"}
+LABEL_DEPENDENT = AI_STAGES | {"review", "dataset"}
+
+
+class LabelingPaused(Exception):
+    pass
+
+GPU_LOCK = threading.Lock()
 
 PHASE_LABELS = {0: "CPU処理前", 1: "CPU済み", 2: "GPU済み", 3: "確認待ち"}
 
@@ -147,6 +156,15 @@ def init_db():
         for table, column, kind, default in ADDED_COLUMNS:
             if column not in db[table].columns_dict:
                 db[table].add_column(column, kind, not_null_default = default)
+        # 旧セッションは分類済みの場合のみON。途中保存の照合用IDは保持する。
+        db.execute("""INSERT OR IGNORE INTO session_ai(session_id, enabled, checkpoint_id)
+                      SELECT s.id, EXISTS(SELECT 1 FROM session_stages st WHERE st.session_id=s.id
+                          AND st.stage_id='labels' AND st.status='done'), s.queue_id FROM sessions s""")
+        # キュー内のジョブは起動時の設定に従い、完了済みの履歴は変更しない。
+        db.execute("""UPDATE session_ai SET enabled = ? WHERE session_id IN
+                      (SELECT id FROM sessions WHERE queue_id IS NOT NULL)""",
+                   [int(config.ENABLE_AI_LABELING)])
+        db.conn.commit()
         set_flow_devices(db)
         sync_stage_devices(db)
         add_missing_stages(db)
@@ -328,6 +346,7 @@ def create_session(db: Database, base_name: str) -> tuple[str, str]:
         "created_at": time,
         "updated_at": time,
     })
+    db["session_ai"].insert({"session_id": session_id, "enabled": int(config.ENABLE_AI_LABELING)})
     return session_id, session_name
 
 #入力動画をセッションに配置
@@ -400,6 +419,8 @@ def get_session_stage(db: Database, session_id: str, stage_id: str, role: str) -
 
 #工程の開始条件の確認
 def can_start_stage(db: Database, session_id: str, stage_id: str, role: str) -> bool:
+    if stage_id in LABEL_DEPENDENT and not db["session_ai"].get(session_id)["enabled"]:
+        return False
     for flow in db["stage_flows"].rows_where("to_stage_id = ?", [stage_id]):
         required_id = flow["from_stage_id"]
         required_role = flow["from_role"] or db["stages"].get(required_id)["role"]
@@ -427,10 +448,14 @@ def is_stage_current(session_id: str, stage_id: str, role: str, output_path: Pat
 
 #各工程を開始する
 def start_stage(session_id: str, stage_id: str, role: str) -> bool:
-    with open_db() as db:
+    with locked_db() as db:
+        if stage_id in AI_STAGES and not db["session_ai"].get(session_id)["enabled"]:
+            return False
         stage = get_session_stage(db, session_id, stage_id, role)
         if stage is None or stage["status"] == "processing":
             return False
+        if db["sessions"].get(session_id)["queue_id"] is None:
+            raise RuntimeError("処理待ちから外れたため" + db["stages"].get(stage_id)["label"] + "を開始しません")
         if not can_start_stage(db, session_id, stage_id, role):
             raise ValueError(db["stages"].get(stage_id)["label"] + "の開始条件を満たしていません")
         db["session_stages"].update((session_id, stage_id, role), {
@@ -443,10 +468,22 @@ def start_stage(session_id: str, stage_id: str, role: str) -> bool:
     write_session_json(session_id)
     return True
 
+#やり直す工程を待機に戻す
+def reset_stages(session_id: str, role: str, stage_ids: list[str]):
+    with open_db() as db:
+        for stage_id in stage_ids:
+            db["session_stages"].update((session_id, stage_id, role), {"status": "waiting", "ready_at": None})
+        refresh_ready_stages(db, session_id)
+        refresh_session(db, session_id)
+
+    write_session_json(session_id)
+
 #クリップの進捗を記録する
 def update_clip_progress(session_id: str, stage_id: str, role: str, done: int, total: int):
     with open_db() as db:
         db["session_stages"].update((session_id, stage_id, role), {"clips_done": done, "clips_total": total})
+        if stage_id in AI_STAGES and done < total and not db["session_ai"].get(session_id)["enabled"]:
+            raise LabelingPaused()
 
 #工程を終える
 def finish_stage(session_id: str, stage_id: str, role: str, status: str, error: str | None = None):
@@ -470,9 +507,16 @@ def run_stage(session_id: str, stage_id: str, role: str, task, output_path: Path
     if not force and is_stage_current(session_id, stage_id, role, output_path):
         return False
     if not start_stage(session_id, stage_id, role):
+        if stage_id in AI_STAGES:
+            with open_db() as db:
+                if not db["session_ai"].get(session_id)["enabled"]:
+                    return False
         raise RuntimeError(stage_id + "の工程を開始できません")
     try:
         task()
+    except LabelingPaused:
+        reset_interrupted_stages([(session_id, stage_id, role)])
+        return False
     except Exception as error:
         finish_stage(session_id, stage_id, role, "error", str(error))
         raise
@@ -486,6 +530,8 @@ def find_stage_targets(stage_id: str, session_ids) -> list[dict]:
         for stage in db["session_stages"].rows_where("stage_id = ? and status != 'processing'", [stage_id]):
             if stage["session_id"] in session_ids and can_start_stage(db, stage["session_id"], stage_id, stage["role"]):
                 stage["session_name"] = db["sessions"].get(stage["session_id"])["name"]
+                if stage_id in AI_STAGES:
+                    stage["checkpoint_id"] = db["session_ai"].get(stage["session_id"])["checkpoint_id"]
                 targets.append(stage)
         return targets
 
@@ -536,9 +582,16 @@ def reset_interrupted_stages(keys: list[tuple[str, str, str]] | None = None):
 
 #"処理待ち系処理"
 def queue_session(session_id: str):
-    with open_db() as db:
+    with locked_db() as db:
+        queue_id = uuid.uuid4().hex
+        previous = db["session_ai"].get(session_id)
+        # OFFで完了したセッションの再投入時は、以前の途中保存を引き継ぐ。
+        checkpoint = previous["checkpoint_id"] if not previous["enabled"] else None
+        db["session_ai"].update(session_id, {
+            "enabled": int(config.ENABLE_AI_LABELING), "checkpoint_id": checkpoint or queue_id,
+        })
         db["sessions"].update(session_id, {
-            "queue_id": uuid.uuid4().hex, "phase": 0, "halt_reason": None, "checks": None, "updated_at": now(),
+            "queue_id": queue_id, "phase": 0, "halt_reason": None, "checks": None, "updated_at": now(),
         })
         refresh_session(db, session_id)
 
@@ -583,6 +636,7 @@ def release_hold(session_id: str) -> int:
         values = {"phase": phase, "halt_reason": None, "checks": json.dumps(checks, ensure_ascii = False), "updated_at": now()}
         if phase == 1:
             queue_id = uuid.uuid4().hex
+            db["session_ai"].update(session_id, {"enabled": int(config.ENABLE_AI_LABELING)})
             values |= {"queue_id": queue_id, "cpu_done_id": queue_id}
         db["sessions"].update(session_id, values)
         refresh_session(db, session_id)
@@ -618,6 +672,7 @@ def list_queued_sessions() -> list[dict]:
                 for video in session_videos(db, session["id"])
             }
             sessions.append({"id": session["id"], "name": session["name"], "queue_id": session["queue_id"],
+                             "ai_enabled": bool(db["session_ai"].get(session["id"])["enabled"]),
                              "cpu_done_id": session["cpu_done_id"], "phase": session["phase"],
                              "halt_reason": session["halt_reason"], "videos": videos})
         return sessions
@@ -628,12 +683,26 @@ def finish_cpu_queue(session_id: str, queue_id: str):
         if session is not None and session["queue_id"] == queue_id:
             db["sessions"].update(session_id, {"cpu_done_id": queue_id})
 
-#""
-def finish_queue(session_id: str, queue_id: str):
+def finish_queue(session_id: str, queue_id: str, checked_ai: bool | None = None):
     with locked_db() as db:
         session = next(db["sessions"].rows_where("id = ?", [session_id]), None)
         if session is not None and session["queue_id"] == queue_id:
+            if checked_ai is not None and checked_ai != bool(db["session_ai"].get(session_id)["enabled"]):
+                # 検査と同時に設定が変わった場合、古い結果でキューを閉じない。
+                db["sessions"].update(session_id, {"phase": 1, "halt_reason": None})
+                refresh_session(db, session_id)
+                return
             db["sessions"].update(session_id, {"queue_id": None, "cpu_done_id": None, "updated_at": now()})
+
+#すべてのセッションを処理待ちから外す
+def stop_all_queues():
+    with locked_db() as db:
+        for session in list(db["sessions"].rows_where("queue_id is not null")):
+            db["sessions"].update(session["id"], {"queue_id": None, "cpu_done_id": None, "updated_at": now()})
+
+def has_processing() -> bool:
+    with open_db() as db:
+        return db["session_stages"].count_where("status = 'processing'") > 0
 
 def has_active_sessions() -> bool:
     with open_db() as db:
@@ -778,6 +847,8 @@ def register_session(sources: dict[str, Path], move: bool) -> dict:
 def refresh_session(db: Database, session_id: str):
     videos = session_videos(db, session_id)
     stages = list(db["session_stages"].rows_where("session_id = ?", [session_id]))
+    if not db["session_ai"].get(session_id)["enabled"]:
+        stages = [s for s in stages if s["stage_id"] not in LABEL_DEPENDENT or s["status"] == "processing"]
     statuses = {video["status"] for video in videos} | {stage["status"] for stage in stages}
     if "ready" in statuses:
         statuses.add("waiting")
@@ -815,10 +886,14 @@ def record_settings(session_id: str, settings: dict):
 
 #セッション工程の一覧
 def session_stage_list(db: Database, session_id: str) -> list[dict]:
+    enabled = db["session_ai"].get(session_id)["enabled"]
     definitions = {stage["id"]: stage for stage in db["stages"].rows}
     stages = []
     for stage in db["session_stages"].rows_where("session_id = ?", [session_id]):
         stage.pop("session_id")
+        if not enabled and stage["stage_id"] in LABEL_DEPENDENT and stage["status"] != "processing":
+            stage.update(status="skipped", actual_sec=None, started_at=None, finished_at=None,
+                         error=None, clips_done=None, clips_total=None)
         stage["label"] = definitions[stage["stage_id"]]["label"]
         stage["sort_order"] = definitions[stage["stage_id"]]["sort_order"]
         stages.append(stage)
@@ -891,6 +966,7 @@ def get_session_status(session_id: str) -> dict | None:
         ]
         queue_id = session["queue_id"]
         return {"id": session_id, "name": session["name"], "status": session["status"],
+                "ai_enabled": bool(db["session_ai"].get(session_id)["enabled"]),
                 "running": queue_id is not None,
                 "cpu_running": queue_id is not None and session["cpu_done_id"] != queue_id,
                 "phase": session["phase"], "halt_reason": session["halt_reason"],
@@ -928,11 +1004,13 @@ def reset_all():
 def write_session_json(session_id: str):
     with open_db() as db:
         session = db["sessions"].get(session_id)
+        ai_enabled = bool(db["session_ai"].get(session_id)["enabled"])
         videos = session_videos(db, session_id)
         persons = {video["id"]: list(db["persons"].rows_where("video_id = ?", [video["id"]])) for video in videos}
         stages = session_stage_list(db, session_id)
 
     data = {
+        "ai_enabled": ai_enabled,
         "id": session["id"],
         "name": session["name"],
         "status": session["status"],

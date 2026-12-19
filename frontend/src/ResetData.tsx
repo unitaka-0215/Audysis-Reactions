@@ -6,7 +6,7 @@ function ResetData() {
   const [message, setMessage] = useState('')
 
   async function reset() {
-    if (!window.confirm('登録したセッションと出力をすべて消します。元に戻せません。よろしいですか？')) return
+    if (!window.confirm('処理中のものを止めて、登録したセッションと出力をすべて消します。元に戻せません。よろしいですか？')) return
 
     setResetting(true)
     setMessage('')

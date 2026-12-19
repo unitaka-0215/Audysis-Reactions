@@ -2,7 +2,7 @@ export type Role = 'speaker' | 'listener'
 
 export type StageRole = Role | 'common'
 
-export type Status = 'waiting' | 'ready' | 'processing' | 'done' | 'error'
+export type Status = 'waiting' | 'ready' | 'processing' | 'done' | 'error' | 'skipped'
 
 export type Device = 'cpu' | 'gpu'
 
@@ -40,6 +40,8 @@ export type StageState = {
   sort_order: number
   runnable: boolean
   started_at: string | null
+  finished_at: string | null
+  actual_sec: number | null
   estimated_sec: number | null
   clips_done: number | null
   clips_total: number | null
@@ -63,6 +65,7 @@ export type CheckResult = {
 }
 
 export type SessionState = {
+  ai_enabled: boolean
   id: string
   name: string
   status: Status | 'hold' | 'excluded'
@@ -102,6 +105,7 @@ export const ROLE_LABELS: Record<StageRole, string> = {
 }
 
 export const STATUS_LABELS: Record<Status, string> = {
+  skipped: 'スキップ',
   waiting: '待機中',
   ready: '開始可能',
   processing: '処理中',

@@ -5,6 +5,10 @@ from contextlib import contextmanager
 from pathlib import Path
 
 
+def fps_output_path(path: str | Path, output_dir: Path) -> Path:
+    return output_dir / (Path(path).stem + "-30fps.mp4")
+
+
 #一時的なファイルに書き込む
 @contextmanager
 def write_output(path: Path) -> Iterator[Path]:

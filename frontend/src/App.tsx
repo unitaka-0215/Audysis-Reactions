@@ -6,14 +6,16 @@ import GpuPage from './GpuPage'
 import HoldPage from './HoldPage'
 import ResetData from './ResetData'
 import ResultsPage from './ResultsPage'
+import ReviewPage from './ReviewPage'
 import SessionProgress from './SessionProgress'
 import type { StartResult } from './SessionProgress'
 
 type UploadStatus = 'idle' | 'uploading' | 'done' | 'error'
 
-type Page = 'hold' | 'preprocess' | 'gpu' | 'results'
+type Page = 'hold' | 'preprocess' | 'gpu' | 'results' | 'review'
 
 function pageFromHash(): Page {
+  if (window.location.hash === '#/review') return 'review'
   if (window.location.hash === '#/hold') return 'hold'
   if (window.location.hash === '#/gpu') return 'gpu'
   if (window.location.hash === '#/results') return 'results'
@@ -123,6 +125,7 @@ function App() {
         <a href="#/"className={page === 'preprocess' ? 'active' : ''}>前処理</a>
         <a href="#/gpu" className={page === 'gpu' ? 'active' : ''}>GPU処理・結果の確認</a>
         <a href="#/results" className={page === 'results' ? 'active' : ''}>処理結果全体の確認</a>
+        <a href="#/review" className={page === 'review' ? 'active' : ''}>動画確認</a>
       </nav>
       <div hidden={page !== 'preprocess'}>
       <section id="upload">
@@ -161,6 +164,7 @@ function App() {
       {page === 'hold' && <HoldPage />}
       {page === 'gpu' && <GpuPage />}
       {page === 'results' && <ResultsPage />}
+      {page === 'review' && <ReviewPage />}
     </>
   )
 }

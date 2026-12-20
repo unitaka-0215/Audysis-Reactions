@@ -280,6 +280,7 @@
 /* ページの切り替え */
 .page-nav {
   display: flex;
+  flex-wrap: wrap;
   justify-content: center;
   gap: 8px;
   padding: 16px;
@@ -301,6 +302,29 @@
   }
 }
 
+#review {
+  select {
+    max-width: 100%;
+    padding: 8px;
+    font: inherit;
+  }
+
+  .review-videos {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(360px, 100%), 1fr));
+    width: 100%;
+    gap: 20px;
+  }
+
+  video {
+    width: 100%;
+    max-height: 65vh;
+    background: black;
+    border-radius: 8px;
+  }
+}
+
+#review,
 #gpu {
   display: flex;
   flex-direction: column;

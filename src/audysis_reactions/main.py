@@ -4,6 +4,8 @@ import time
 import traceback
 import uuid
 from fastapi import FastAPI, UploadFile, HTTPException, Query
+from fastapi.responses import FileResponse
+from audysis_reactions.session import review_videos
 from pydantic import BaseModel
 from pathlib import Path
 from audysis_reactions.session import init_db, register_session, queue_session, get_session_status, list_session_ids
@@ -102,6 +104,21 @@ def read_sessions(ids: list[str] = Query(default = [])):
 @app.get("/api/sessions/all")
 def read_all_sessions():
     return session_states(list_session_ids())
+
+@app.get("/api/review/sessions")
+def read_review_sessions():
+    sessions = {}
+    for session_id, name, role, _ in review_videos():
+        session = sessions.setdefault(session_id, {"id": session_id, "name": name, "roles": []})
+        session["roles"].append(role)
+    return {"sessions": list(sessions.values())}
+
+@app.get("/api/review/sessions/{session_id}/{role}")
+def read_review_video(session_id: str, role: str):
+    for _, _, video_role, path in review_videos(session_id):
+        if video_role == role:
+            return FileResponse(path, media_type="video/mp4", headers={"Cache-Control": "private, no-cache"})
+    raise HTTPException(status_code=404, detail="処理済みの動画が見つかりません")
 
 # 待機セッションと工程一覧
 @app.get("/api/stages/waiting")

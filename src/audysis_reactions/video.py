@@ -13,7 +13,7 @@ import mediapipe as mp
 import pandas as pd
 from mediapipe.tasks.python import vision, BaseOptions
 from mediapipe.tasks.python.vision.face_landmarker import Blendshapes
-from audysis_reactions.output import write_output
+from audysis_reactions.output import fps_output_path, write_output
 MODEL_PATH = "models/mediaPipeModels/face_landmarker.task"
 
 
@@ -91,9 +91,6 @@ def get_video_info(path: str) -> dict:
   }
 
 VIDEO_ENCODE_ARGS = ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "19", "-b:v", "0", "-pix_fmt", "yuv420p"]
-
-def fps_output_path(path: str | Path, output_dir: Path) -> Path:
-  return output_dir / (Path(path).stem + "-30fps.mp4")
 
 #動画を30fpsに変換・保存する
 def convert_30fps(path: str | Path, output_dir: Path) -> Path:

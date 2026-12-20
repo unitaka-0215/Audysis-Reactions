@@ -13,7 +13,7 @@ from datetime import datetime
 from pathlib import Path
 from sqlite_utils import Database
 from audysis_reactions import config
-from audysis_reactions.output import write_output
+from audysis_reactions.output import fps_output_path, write_output
 
 #セッションと記録の保存
 AUDYSIS_DIR = Path.home() / "Audysis-Output"
@@ -973,6 +973,28 @@ def get_session_status(session_id: str) -> dict | None:
                 "excluded": bool(session["excluded"]),
                 "checks": json.loads(session["checks"] or "{}"),
                 "videos": videos, "stages": session_stage_list(db, session_id)}
+
+#変換が完了し、30fpsの出力が残っている動画
+def review_videos(session_id: str | None = None) -> list[tuple[str, str, str, Path]]:
+    sql = """
+        SELECT s.id, s.name, v.role, v.original_name
+        FROM sessions s JOIN videos v ON v.session_id = s.id
+        JOIN session_stages st ON st.session_id = s.id AND st.role = v.role
+        WHERE st.stage_id = v.role || '_video' AND st.status = 'done'
+    """
+    params = []
+    if session_id is not None:
+        sql += " AND s.id = ?"
+        params.append(session_id)
+    videos = []
+    with open_db() as db:
+        for row in db.query(sql + " ORDER BY s.created_at DESC", params):
+            role = row["role"]
+            folder = session_dir(row["name"]) / role / OUTPUT_FOLDERS[role]
+            path = fps_output_path(row["original_name"], folder)
+            if path.is_file():
+                videos.append((row["id"], row["name"], role, path))
+    return videos
 
 #セッションID
 def list_session_ids() -> list[str]:

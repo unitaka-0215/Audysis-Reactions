@@ -99,6 +99,7 @@ ADDED_COLUMNS = [
     ("sessions", "checks", str, None),
     ("sessions", "excluded", int, 0),
     ("sessions", "review_exclusions", str, None),
+    ("sessions", "video_timing", str, None),
     ("persons", "participant_id", str, None),
     ("persons", "submission_no", int, None),
 ]
@@ -952,6 +953,59 @@ def assign_participant(session_id: str, role: str, participant_id: str | None, s
 
     write_session_json(session_id)
 
+def video_timing(session: dict, videos: list[dict]) -> dict:
+    saved = json.loads(session["video_timing"] or "{}")
+    durations = {v["role"]: round(v["duration_sec"] * 1000) if v["duration_sec"] else None for v in videos}
+    speaker, listener = durations.get("speaker"), durations.get("listener")
+    return {
+        "duration_ms": durations,
+        "duration_delta_ms": listener - speaker if speaker is not None and listener is not None else None,
+        "anchors": saved.get("anchors", []),
+        "playback_extremes": saved.get("playback_extremes", {}),
+    }
+
+
+def update_video_timing(session_id: str, speaker_ms: int, listener_ms: int,
+                        remove: bool = False, playback: bool = False) -> dict:
+    with locked_db() as db:
+        row = next(db["sessions"].rows_where("id = ?", [session_id]), None)
+        if row is None:
+            raise ValueError("セッションが見つかりません")
+        timing = video_timing(row, session_videos(db, session_id))
+        durations = timing["duration_ms"]
+        if set(durations) != {"speaker", "listener"}:
+            raise ValueError("話し手と聞き手の両方の動画が必要です")
+        if not remove:
+            for role, ms in (("speaker", speaker_ms), ("listener", listener_ms)):
+                if ms < 0 or (not playback and (durations[role] is None or ms > durations[role])):
+                    raise ValueError("各動画の長さの範囲内で時刻を指定してください")
+        delta = listener_ms - speaker_ms
+        point = {"speaker_ms": speaker_ms, "listener_ms": listener_ms, "delta_ms": delta}
+        anchors = timing["anchors"]
+        extremes = timing["playback_extremes"]
+        if playback:
+            if remove or not delta:
+                raise ValueError("再生時刻差が不正です")
+            key = "positive" if delta > 0 else "negative"
+            if key in extremes and abs(delta) <= abs(extremes[key]["delta_ms"]):
+                return timing
+            extremes[key] = point
+        elif remove:
+            if point in anchors:
+                anchors.remove(point)
+        else:
+            if point in anchors:
+                return timing
+            if any((a["speaker_ms"] - speaker_ms) * (a["listener_ms"] - listener_ms) <= 0 for a in anchors):
+                raise ValueError("既存の対応点と時刻が重複または逆転しています。修正する点を先に削除してください")
+            anchors.append(point)
+            anchors.sort(key=lambda p: p["speaker_ms"])
+        saved = {"anchors": anchors, "playback_extremes": extremes}
+        db["sessions"].update(session_id, {"video_timing": json.dumps(saved), "updated_at": now()})
+    write_session_json(session_id)
+    return timing
+
+
 #セッションの処理状態
 def get_session_status(session_id: str) -> dict | None:
     with open_db() as db:
@@ -974,6 +1028,7 @@ def get_session_status(session_id: str) -> dict | None:
                 "phase": session["phase"], "halt_reason": session["halt_reason"],
                 "excluded": bool(session["excluded"]),
                 "review_exclusions": json.loads(session["review_exclusions"] or "[]"),
+                "video_timing": video_timing(session, videos),
                 "checks": json.loads(session["checks"] or "{}"),
                 "videos": videos, "stages": session_stage_list(db, session_id)}
 
@@ -1082,6 +1137,7 @@ def write_session_json(session_id: str):
         "halt_reason": session["halt_reason"],
         "excluded": bool(session["excluded"]),
         "review_exclusions": json.loads(session["review_exclusions"] or "[]"),
+        "video_timing": video_timing(session, videos),
         "checks": json.loads(session["checks"]) if session["checks"] else None,
         "created_at": session["created_at"],
         "updated_at": session["updated_at"],

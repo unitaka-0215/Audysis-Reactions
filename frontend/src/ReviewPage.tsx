@@ -1,6 +1,6 @@
 import { ReviewExclusions } from './ReviewSummary'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { ROLE_LABELS, type Role } from './sessionState'
+import { ROLE_LABELS, type Role, type VideoTiming } from './sessionState'
 import { mergeSpeechSegments, speechAt, syncVideos, type PlaybackState, type Segment } from './reviewPlayback'
 
 type ReviewSession = { id: string, name: string, roles: Role[] }
@@ -47,6 +47,8 @@ function ReviewVideos({ session }: { session: ReviewSession }) {
   const listener = useRef<HTMLVideoElement>(null)
   const playback = useRef<ReturnType<typeof syncVideos> | null>(null)
   const [failed, setFailed] = useState<Role[]>([])
+  const [extremes, setExtremes] = useState<VideoTiming['playback_extremes']>()
+  const [driftError, setDriftError] = useState(false)
   const [state, setState] = useState<PlaybackState>({ time: 0, duration: 0, playing: false, error: false })
   const roles = ['speaker', 'listener'] as const
   const paired = roles.every(role => session.roles.includes(role) && !failed.includes(role))
@@ -57,13 +59,26 @@ function ReviewVideos({ session }: { session: ReviewSession }) {
 
   useLayoutEffect(() => {
     if (!paired || !speaker.current || !listener.current) return
-    const controller = syncVideos(speaker.current, listener.current, setState)
+    let pending = Promise.resolve()
+    const controller = syncVideos(speaker.current, listener.current, setState, (speaker_ms, listener_ms) => {
+      pending = pending.then(async () => {
+        const response = await fetch(`/api/review/sessions/${session.id}/timing`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ speaker_ms, listener_ms, playback: true }),
+          keepalive: true,
+        })
+        if (!response.ok) throw new Error()
+        const timing: VideoTiming = await response.json()
+        setExtremes(timing.playback_extremes)
+      }).catch(() => setDriftError(true))
+    })
     playback.current = controller
     return () => {
       controller.dispose()
       playback.current = null
     }
-  }, [paired])
+  }, [paired, session.id])
 
   return (
     <>
@@ -111,8 +126,9 @@ function ReviewVideos({ session }: { session: ReviewSession }) {
         </div>
       )}
       {paired && state.error && <p className="status error">同時再生に失敗しました。もう一度再生してください。</p>}
+      {driftError && <p role="alert" className="status error">再生補正前のずれを保存できませんでした。</p>}
       <ReviewTranscript sessionId={session.id} time={state.time} />
-      <ReviewExclusions sessionId={session.id} time={state.time} seek={seconds => {
+      <ReviewExclusions sessionId={session.id} time={state.time} extremes={extremes} seek={seconds => {
         if (playback.current) playback.current.seek(seconds)
         else {
           const video = speaker.current ?? listener.current

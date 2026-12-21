@@ -1,14 +1,16 @@
 import { useEffect, useState } from 'react'
-import { exclusionTotalMs, reviewWarnings, type ReviewInterval, type SessionState } from './sessionState'
+import { exclusionTotalMs, reviewWarnings, type ReviewInterval, type SessionState, type VideoTiming } from './sessionState'
 
 function timestamp(ms: number) {
   const seconds = (ms % 60000 / 1000).toFixed(3).padStart(6, '0')
   return Math.floor(ms / 60000) + ':' + seconds
 }
 
-type Summary = { warnings: string[], intervals: ReviewInterval[] }
+type Summary = { warnings: string[], intervals: ReviewInterval[], timing: VideoTiming }
 
-type ReviewProps = { sessionId: string, time: number, seek: (seconds: number) => void }
+type ReviewProps = {
+  sessionId: string, time: number, seek: (seconds: number) => void, extremes?: VideoTiming['playback_extremes']
+}
 
 export function ReviewSummary({ sessions }: { sessions: SessionState[] }) {
   if (!sessions.length) return null
@@ -57,7 +59,78 @@ export function ReviewSummary({ sessions }: { sessions: SessionState[] }) {
   )
 }
 
-export function ReviewExclusions({ sessionId, time, seek }: ReviewProps) {
+function signed(ms: number) {
+  return `${ms > 0 ? '+' : ''}${ms} ms`
+}
+
+function TimingEditor({ timing, url, current, seek }: {
+  timing: VideoTiming, url: string, current: number, seek: (seconds: number) => void
+}) {
+  const [anchors, setAnchors] = useState(timing.anchors)
+  const [speaker, setSpeaker] = useState<number | ''>('')
+  const [listener, setListener] = useState<number | ''>('')
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+  const extremes = Object.values(timing.playback_extremes)
+
+  async function save(speaker_ms: number, listener_ms: number, remove = false) {
+    setSaving(true)
+    setError('')
+    try {
+      const response = await fetch(url + '/timing', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ speaker_ms, listener_ms, remove }),
+      })
+      const body = await response.json()
+      if (!response.ok) throw new Error(response.status === 400 ? body.detail : '対応点を保存できませんでした')
+      setAnchors(body.anchors)
+      if (!remove) {
+        setSpeaker('')
+        setListener('')
+      }
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : '対応点を保存できませんでした')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <details>
+      <summary>動画のずれ（対応点 {anchors.length}件・長さの差 {signed(timing.duration_delta_ms ?? 0)}）</summary>
+      <p>同じ出来事が映る時刻をそれぞれ指定してください。差は聞き手の時刻から話し手の時刻を引いた値です。再生や学習データの時刻は変更しません。</p>
+      <form className="review-controls" onSubmit={event => {
+        event.preventDefault()
+        if (speaker !== '' && listener !== '') save(speaker, listener)
+      }}>
+        <label>話し手（ms）<input required type="number" min="0" max={timing.duration_ms.speaker ?? undefined}
+          value={speaker} onChange={e => setSpeaker(e.target.value === '' ? '' : e.target.valueAsNumber)} /></label>
+        <button type="button" onClick={() => setSpeaker(current)}>現在位置を話し手に設定</button>
+        <label>聞き手（ms）<input required type="number" min="0" max={timing.duration_ms.listener ?? undefined}
+          value={listener} onChange={e => setListener(e.target.value === '' ? '' : e.target.valueAsNumber)} /></label>
+        <button type="button" onClick={() => setListener(current)}>現在位置を聞き手に設定</button>
+        <button disabled={saving} type="submit">対応点を保存</button>
+      </form>
+      {error && <p role="alert" className="status error">{error}</p>}
+      <ul>{anchors.map(point => (
+        <li key={point.speaker_ms}>
+          <button type="button" onClick={() => seek(point.speaker_ms / 1000)}>話し手 {timestamp(point.speaker_ms)}</button>
+          {' '}<button type="button" onClick={() => seek(point.listener_ms / 1000)}>聞き手 {timestamp(point.listener_ms)}</button>
+          {' '}差 {signed(point.delta_ms)}{' '}
+          <button type="button" disabled={saving} onClick={() => save(point.speaker_ms, point.listener_ms, true)}>削除</button>
+        </li>
+      ))}</ul>
+      <p>同時再生の補正前に観測した最大のずれ（方向別）</p>
+      {!extremes.length && <p className="note">補正記録なし</p>}
+      {extremes.map(point => <p key={point.delta_ms}>
+        話し手 {timestamp(point.speaker_ms)} ／ 聞き手 {timestamp(point.listener_ms)}　差 {signed(point.delta_ms)}
+      </p>)}
+    </details>
+  )
+}
+
+export function ReviewExclusions({ sessionId, time, seek, extremes }: ReviewProps) {
   const url = `/api/review/sessions/${sessionId}`
   const [summary, setSummary] = useState<Summary | null>(null)
   const [start, setStart] = useState<number | null>(null)
@@ -72,7 +145,7 @@ export function ReviewExclusions({ sessionId, time, seek }: ReviewProps) {
         if (!response.ok) throw new Error()
         const session: SessionState = await response.json()
         if (!controller.signal.aborted) {
-          setSummary({ warnings: reviewWarnings(session), intervals: session.review_exclusions })
+          setSummary({ warnings: reviewWarnings(session), intervals: session.review_exclusions, timing: session.video_timing })
         }
       } catch {
         if (!controller.signal.aborted) setError('警告と除外区間を取得できませんでした')
@@ -147,6 +220,10 @@ export function ReviewExclusions({ sessionId, time, seek }: ReviewProps) {
         )}
       </div>
       {error && <p role="alert" className="status error">{error}</p>}
+      {summary.timing.duration_delta_ms !== null && (
+        <TimingEditor url={url} current={current} seek={seek}
+          timing={{ ...summary.timing, playback_extremes: extremes ?? summary.timing.playback_extremes }} />
+      )}
     </section>
   )
 }

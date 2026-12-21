@@ -30,6 +30,25 @@ class ReviewExclusionsTest(unittest.TestCase):
         self.assertEqual(session.get_session_status(self.sid)["review_exclusions"], result)
         self.assertEqual(session.update_review_exclusions(self.sid, 0, 2000, remove=True), result[1:])
 
+    def test_timing(self):
+        timing = session.get_session_status(self.sid)["video_timing"]
+        self.assertEqual(timing["duration_delta_ms"], -1000)
+        self.assertEqual(timing["anchors"], [])
+        session.update_video_timing(self.sid, 9500, 8900)
+        for _ in range(2):
+            session.update_video_timing(self.sid, 500, 610)
+        for times in [(-1, 1), (100, 9001), (400, 800), (500, 601)]:
+            with self.assertRaises(ValueError):
+                session.update_video_timing(self.sid, *times)
+        for ms in [1100, 1050, 850]:
+            timing = session.update_video_timing(self.sid, 1000, ms, playback=True)
+        self.assertEqual([a["delta_ms"] for a in timing["anchors"]], [110, -600])
+        self.assertEqual(timing["playback_extremes"]["positive"]["delta_ms"], 100)
+        self.assertEqual(timing["playback_extremes"]["negative"]["delta_ms"], -150)
+        self.assertEqual(json.loads(self.output.read_text(encoding="utf-8"))["video_timing"], timing)
+        session.update_video_timing(self.sid, 500, 610, remove=True)
+        self.assertEqual(session.get_session_status(self.sid)["video_timing"]["anchors"], timing["anchors"][1:])
+
     def test_outside_common_range(self):
         for start, end in [(0, 9001), (20, 20), (-1, 1), (100, 90)]:
             with self.assertRaises(ValueError):

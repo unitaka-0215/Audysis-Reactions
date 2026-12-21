@@ -47,6 +47,43 @@ function SessionResult({ session, participants, onParticipantsChanged }: ResultP
   )
 }
 
+function DatasetExport({ sessions }: { sessions: SessionState[] }) {
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const [result, setResult] = useState('')
+  const count = sessions.filter(s => s.phase === 3 && !s.running && !s.excluded &&
+    !s.halt_reason && s.status !== 'error' && s.videos.length === 2).length
+
+  async function create() {
+    setBusy(true)
+    setError('')
+    setResult('')
+    try {
+      const response = await fetch('/api/datasets', { method: 'POST' })
+      const body = await response.json()
+      if (!response.ok) throw new Error(body.detail || `HTTP ${response.status}`)
+      setResult(`${body.sessions}セッション・背景除去済み動画${body.backgrounds}本を保存しました。保存先　${body.path}`)
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : '作成に失敗しました')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="review-summary">
+      <h3>AI学習用データセット</h3>
+      <p>全体確認済みの話し手・聞き手のペア（{count}件）を1つのZIPに保存します。</p>
+      <p className="note">除外区間の音声は無音にし、重なる動画クリップ・文字起こし・解析行は省きます。音声と人物映像を含むため、共有範囲にご注意ください。</p>
+      <button type="button" disabled={busy || !count} onClick={create}>
+        {busy ? '作成中…' : '学習用ZIPを作成'}
+      </button>
+      {error && <p role="alert" className="status error">{error}</p>}
+      {result && <p role="status" style={{ overflowWrap: 'anywhere' }}>{result}</p>}
+    </div>
+  )
+}
+
 //処理全体の確認画面
 function ResultsPage() {
   const [sessions, setSessions] = useState<SessionState[]>([])
@@ -99,6 +136,7 @@ function ResultsPage() {
         {message && <p className="status error">{message}</p>}
         {!workerAlive && <p className="status warning">{WORKER_STOPPED_MESSAGE}</p>}
         <ReviewSummary sessions={sessions} />
+        <DatasetExport sessions={sessions} />
 
         <h3 className="group-title">問題があり停止したセッション({halted.length})</h3>
         {halted.length === 0 && <p className="note">ありません</p>}

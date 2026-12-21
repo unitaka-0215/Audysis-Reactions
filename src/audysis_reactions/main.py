@@ -5,7 +5,7 @@ import traceback
 import uuid
 from fastapi import FastAPI, UploadFile, HTTPException, Query
 from fastapi.responses import FileResponse
-from audysis_reactions.session import review_transcript, review_videos, update_review_exclusions
+from audysis_reactions.session import review_transcript, review_videos, update_review_exclusions, update_video_timing
 from pydantic import BaseModel
 from pathlib import Path
 from audysis_reactions.session import init_db, register_session, queue_session, get_session_status, list_session_ids
@@ -15,6 +15,7 @@ from audysis_reactions.session import worker_alive, reset_interrupted_stages, re
 from audysis_reactions.session import list_participants, create_participant, assign_participant
 from audysis_reactions.session import UPLOAD_TMP_DIR, ROLE_LABELS, CPU_STAGES
 from audysis_reactions.checks import continue_session
+from audysis_reactions.dataset import create_dataset
 from audysis_reactions.gpu_tasks import GPU_TASKS
 
 app = FastAPI()
@@ -105,6 +106,18 @@ def read_sessions(ids: list[str] = Query(default = [])):
 def read_all_sessions():
     return session_states(list_session_ids())
 
+@app.post("/api/datasets")
+def export_dataset():
+    try:
+        return create_dataset()
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except FileNotFoundError as error:
+        raise HTTPException(status_code=422, detail=f"解析ファイルが見つかりません。{error.filename}") from error
+    except Exception as error:
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=f"データセットの作成に失敗しました。{error}") from error
+
 @app.get("/api/review/sessions")
 def read_review_sessions():
     sessions = {}
@@ -119,6 +132,19 @@ def read_review_summary(session_id: str):
     if session is None:
         raise HTTPException(status_code=404, detail="セッションが見つかりません")
     return session
+
+class TimingPoint(BaseModel):
+    speaker_ms: int
+    listener_ms: int
+    remove: bool = False
+    playback: bool = False
+
+@app.post("/api/review/sessions/{session_id}/timing")
+def edit_video_timing(session_id: str, point: TimingPoint):
+    try:
+        return update_video_timing(session_id, point.speaker_ms, point.listener_ms, point.remove, point.playback)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
 
 class ReviewInterval(BaseModel):
     start_ms: int

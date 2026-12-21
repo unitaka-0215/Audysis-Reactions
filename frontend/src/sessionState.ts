@@ -66,6 +66,14 @@ export type CheckResult = {
 
 export type ReviewInterval = { start_ms: number, end_ms: number }
 
+export type TimingPoint = { speaker_ms: number, listener_ms: number, delta_ms: number }
+export type VideoTiming = {
+  duration_ms: Partial<Record<Role, number | null>>
+  duration_delta_ms: number | null
+  anchors: TimingPoint[]
+  playback_extremes: Partial<Record<'positive' | 'negative', TimingPoint>>
+}
+
 export function exclusionTotalMs(intervals: ReviewInterval[]) {
   let total = 0
   let end = 0
@@ -77,6 +85,7 @@ export function exclusionTotalMs(intervals: ReviewInterval[]) {
 }
 
 export type SessionState = {
+  video_timing: VideoTiming
   review_exclusions: ReviewInterval[]
   ai_enabled: boolean
   id: string

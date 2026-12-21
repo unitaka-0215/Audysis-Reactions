@@ -63,7 +63,7 @@ class Video extends EventTarget {
   pause() { this.paused = true }
 }
 
-function setup(t) {
+function setup(t, onDrift) {
   let frame
   globalThis.requestAnimationFrame = callback => { frame = callback }
   globalThis.cancelAnimationFrame = () => { frame = undefined }
@@ -71,7 +71,7 @@ function setup(t) {
   const b = new Video()
   b.duration = 8
   let state
-  const player = syncVideos(a, b, next => { state = next })
+  const player = syncVideos(a, b, next => { state = next }, onDrift)
   t.after(() => {
     player.dispose()
     delete globalThis.requestAnimationFrame
@@ -122,6 +122,20 @@ test('rapid seeks and buffering wait for both videos before resuming', t => {
   player.dispose()
   b.dispatchEvent(new Event('canplay'))
   assert.ok(a.paused && b.paused)
+})
+
+test('only new signed drift extremes are captured before correction', async t => {
+  const seen = []
+  const { a, b, player, tick } = setup(t, (speaker, listener) => seen.push([speaker, listener]))
+  player.toggle()
+  await new Promise(resolve => setImmediate(resolve))
+  for (const time of [3.01, 2.9, 2.95, 3.1, 3.2]) {
+    a.currentTime = 3
+    b.currentTime = time
+    tick()
+    await new Promise(resolve => setImmediate(resolve))
+  }
+  assert.deepEqual(seen, [[3000, 2900], [3000, 3100], [3000, 3200]])
 })
 
 test('drift is corrected and a failed restart stops both videos', async t => {

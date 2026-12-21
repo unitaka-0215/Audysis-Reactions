@@ -37,6 +37,7 @@ export function syncVideos(
   speaker: HTMLVideoElement,
   listener: HTMLVideoElement,
   update: (state: PlaybackState) => void,
+  onDrift?: (speakerMs: number, listenerMs: number) => void,
 ) {
   const videos = [speaker, listener]
   const events = new AbortController()
@@ -46,6 +47,8 @@ export function syncVideos(
   let error = false
   let attempt = 0
   let frame = 0
+  let minDrift = 0
+  let maxDrift = 0
 
   function publish() {
     update({ time, duration, playing, error })
@@ -71,6 +74,14 @@ export function syncVideos(
     time = speaker.currentTime
     if (time >= duration || listener.ended) return finish()
     if (Math.abs(listener.currentTime - time) > 1 / 30) {
+      const speakerMs = Math.round(time * 1000)
+      const listenerMs = Math.round(listener.currentTime * 1000)
+      const drift = listenerMs - speakerMs
+      if (drift < minDrift || drift > maxDrift) {
+        minDrift = Math.min(minDrift, drift)
+        maxDrift = Math.max(maxDrift, drift)
+        onDrift?.(speakerMs, listenerMs)
+      }
       hold(time)
       resume()
       return

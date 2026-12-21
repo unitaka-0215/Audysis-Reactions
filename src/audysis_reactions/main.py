@@ -5,7 +5,7 @@ import traceback
 import uuid
 from fastapi import FastAPI, UploadFile, HTTPException, Query
 from fastapi.responses import FileResponse
-from audysis_reactions.session import review_videos
+from audysis_reactions.session import review_transcript, review_videos, update_review_exclusions
 from pydantic import BaseModel
 from pathlib import Path
 from audysis_reactions.session import init_db, register_session, queue_session, get_session_status, list_session_ids
@@ -112,6 +112,29 @@ def read_review_sessions():
         session = sessions.setdefault(session_id, {"id": session_id, "name": name, "roles": []})
         session["roles"].append(role)
     return {"sessions": list(sessions.values())}
+
+@app.get("/api/review/sessions/{session_id}/summary")
+def read_review_summary(session_id: str):
+    session = get_session_status(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="セッションが見つかりません")
+    return session
+
+class ReviewInterval(BaseModel):
+    start_ms: int
+    end_ms: int
+    remove: bool = False
+
+@app.post("/api/review/sessions/{session_id}/exclusions")
+def edit_review_exclusions(session_id: str, interval: ReviewInterval):
+    try:
+        return update_review_exclusions(session_id, interval.start_ms, interval.end_ms, interval.remove)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error))
+
+@app.get("/api/review/sessions/{session_id}/transcript")
+def read_review_transcript(session_id: str):
+    return {"segments": review_transcript(session_id)}
 
 @app.get("/api/review/sessions/{session_id}/{role}")
 def read_review_video(session_id: str, role: str):

@@ -3,7 +3,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from faster_whisper import WhisperModel
-from audysis_reactions.output import write_output
+from audysis_reactions.output import transcript_output_path, write_output
 from audysis_reactions.speaker_audio import wav_output_path, speech_output_path, load_wav, AUDIO_SAMPLE_RATE
 from audysis_reactions.speaker_stream import SAMPLE_HZ
 
@@ -21,9 +21,6 @@ SEGMENT_COLUMNS = ["transcript_segment", "speech_segment", "start_ms", "end_ms",
 WORD_COLUMNS = ["transcript_segment", "speech_segment", "start_ms", "end_ms", "start_frame", "end_frame",
                 "word", "probability"] + RECEIVE_COLUMNS
 
-
-def transcript_output_path(video_name: str, output_dir: Path) -> Path:
-    return output_dir / (Path(video_name).stem + "-transcript.csv")
 
 def words_output_path(video_name: str, output_dir: Path) -> Path:
     return output_dir / (Path(video_name).stem + "-words.csv")

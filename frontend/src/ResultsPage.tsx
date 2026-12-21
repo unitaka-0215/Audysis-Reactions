@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import CheckTable from './CheckTable'
+import { ReviewSummary } from './ReviewSummary'
 import PhaseBadge from './PhaseBadge'
 import QualityNotes from './QualityNotes'
 import { TimeStatistics } from './TimeSummary'
@@ -97,6 +98,7 @@ function ResultsPage() {
       <div className="session-progress">
         {message && <p className="status error">{message}</p>}
         {!workerAlive && <p className="status warning">{WORKER_STOPPED_MESSAGE}</p>}
+        <ReviewSummary sessions={sessions} />
 
         <h3 className="group-title">問題があり停止したセッション({halted.length})</h3>
         {halted.length === 0 && <p className="note">ありません</p>}

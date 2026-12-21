@@ -1,3 +1,4 @@
+import csv
 import hashlib
 import json
 import re
@@ -13,7 +14,7 @@ from datetime import datetime
 from pathlib import Path
 from sqlite_utils import Database
 from audysis_reactions import config
-from audysis_reactions.output import fps_output_path, write_output
+from audysis_reactions.output import fps_output_path, transcript_output_path, write_output
 
 #セッションと記録の保存
 AUDYSIS_DIR = Path.home() / "Audysis-Output"
@@ -97,6 +98,7 @@ ADDED_COLUMNS = [
     ("sessions", "halt_reason", str, None),
     ("sessions", "checks", str, None),
     ("sessions", "excluded", int, 0),
+    ("sessions", "review_exclusions", str, None),
     ("persons", "participant_id", str, None),
     ("persons", "submission_no", int, None),
 ]
@@ -971,10 +973,11 @@ def get_session_status(session_id: str) -> dict | None:
                 "cpu_running": queue_id is not None and session["cpu_done_id"] != queue_id,
                 "phase": session["phase"], "halt_reason": session["halt_reason"],
                 "excluded": bool(session["excluded"]),
+                "review_exclusions": json.loads(session["review_exclusions"] or "[]"),
                 "checks": json.loads(session["checks"] or "{}"),
                 "videos": videos, "stages": session_stage_list(db, session_id)}
 
-#変換が完了し、30fpsの出力が残っている動画
+#変換が完了した30fps動画
 def review_videos(session_id: str | None = None) -> list[tuple[str, str, str, Path]]:
     sql = """
         SELECT s.id, s.name, v.role, v.original_name
@@ -995,6 +998,45 @@ def review_videos(session_id: str | None = None) -> list[tuple[str, str, str, Pa
             if path.is_file():
                 videos.append((row["id"], row["name"], role, path))
     return videos
+
+def update_review_exclusions(session_id: str, start_ms: int, end_ms: int, remove: bool = False) -> list[dict]:
+    with locked_db() as db:
+        session = next(db["sessions"].rows_where("id = ?", [session_id]), None)
+        if session is None:
+            raise ValueError("セッションが見つかりません")
+        intervals = json.loads(session["review_exclusions"] or "[]")
+        interval = {"start_ms": start_ms, "end_ms": end_ms}
+        if remove:
+            intervals = [entry for entry in intervals if entry != interval]
+        elif interval not in intervals:
+            durations = [v["duration_sec"] for v in session_videos(db, session_id) if v["duration_sec"]]
+            if not 0 <= start_ms < end_ms or not durations or end_ms > round(min(durations) * 1000):
+                raise ValueError("動画の範囲内で開始位置より後に終了位置を指定してください")
+            intervals.append(interval)
+            intervals.sort(key=lambda entry: entry["start_ms"])
+        db["sessions"].update(session_id, {"review_exclusions": json.dumps(intervals), "updated_at": now()})
+    write_session_json(session_id)
+    return intervals
+
+def review_transcript(session_id: str) -> list[dict] | None:
+    sql = """
+        SELECT s.name, v.original_name
+        FROM sessions s JOIN videos v ON v.session_id = s.id
+        JOIN session_stages st ON st.session_id = s.id AND st.role = v.role
+        WHERE s.id = ? AND v.role = 'speaker' AND st.stage_id = 'transcript' AND st.status = 'done'
+    """
+    with open_db() as db:
+        video = next(db.query(sql, [session_id]), None)
+    if video is None:
+        return None
+    folder = session_dir(video["name"]) / "speaker" / "transcript"
+    path = transcript_output_path(video["original_name"], folder)
+    try:
+        with path.open(encoding="utf-8-sig", newline="") as file:
+            return [{"start_ms": float(row["start_ms"]), "end_ms": float(row["end_ms"]), "text": row["text"]}
+                    for row in csv.DictReader(file) if row["text"]]
+    except FileNotFoundError:
+        return None
 
 #セッションID
 def list_session_ids() -> list[str]:
@@ -1039,6 +1081,7 @@ def write_session_json(session_id: str):
         "phase": session["phase"],
         "halt_reason": session["halt_reason"],
         "excluded": bool(session["excluded"]),
+        "review_exclusions": json.loads(session["review_exclusions"] or "[]"),
         "checks": json.loads(session["checks"]) if session["checks"] else None,
         "created_at": session["created_at"],
         "updated_at": session["updated_at"],

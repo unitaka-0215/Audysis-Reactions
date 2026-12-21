@@ -64,7 +64,20 @@ export type CheckResult = {
   continued_at?: string
 }
 
+export type ReviewInterval = { start_ms: number, end_ms: number }
+
+export function exclusionTotalMs(intervals: ReviewInterval[]) {
+  let total = 0
+  let end = 0
+  for (const interval of intervals.toSorted((a, b) => a.start_ms - b.start_ms)) {
+    total += Math.max(0, interval.end_ms - Math.max(end, interval.start_ms))
+    end = Math.max(end, interval.end_ms)
+  }
+  return total
+}
+
 export type SessionState = {
+  review_exclusions: ReviewInterval[]
   ai_enabled: boolean
   id: string
   name: string
@@ -136,6 +149,21 @@ export function qualityWarnings(session: SessionState, role: Role): CheckItem[] 
   return Object.values(session.checks).flatMap((check) =>
     check ? check.items.filter((item) => item.status === 'warn' && item.role === role) : [],
   )
+}
+
+export function reviewWarnings(session: SessionState) {
+  const warnings = session.videos.flatMap(video =>
+    video.warnings.map(message => ROLE_LABELS[video.role] + '・' + message),
+  )
+  for (const step of ['cpu', 'gpu', 'overall'] as const) {
+    for (const item of session.checks[step]?.items ?? []) {
+      if (item.status !== 'warn' && item.status !== 'ng') continue
+      const source = item.role ? ROLE_LABELS[item.role] : CHECK_LABELS[step]
+      const label = item.label.startsWith(source) ? item.label : source + '・' + item.label
+      warnings.push((item.status === 'ng' ? '問題あり・' : '') + label + '　' + item.detail)
+    }
+  }
+  return warnings
 }
 
 export const WORKER_STOPPED_MESSAGE = 'ジョブ管理プロセスが動いていません。audysis-worker を起動してください'

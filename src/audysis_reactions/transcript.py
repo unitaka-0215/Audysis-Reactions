@@ -3,7 +3,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from faster_whisper import WhisperModel
-from audysis_reactions.output import transcript_output_path, write_output
+from audysis_reactions.output import continuous_transcript, transcript_output_path, write_output
 from audysis_reactions.speaker_audio import wav_output_path, speech_output_path, load_wav, AUDIO_SAMPLE_RATE
 from audysis_reactions.speaker_stream import SAMPLE_HZ
 
@@ -86,4 +86,7 @@ def process_transcript(video_name: str, audio_dir: Path, output_dir: Path):
     finally:
         del model
     save_csv(words, words_output_path(video_name, output_dir))
-    save_csv(segments, transcript_output_path(video_name, output_dir))
+    path = transcript_output_path(video_name, output_dir)
+    with write_output(path.with_suffix(".txt")) as temp:
+        temp.write_text(continuous_transcript(segments["text"]), encoding="utf-8")
+    save_csv(segments, path)

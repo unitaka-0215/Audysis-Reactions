@@ -27,12 +27,21 @@ ZIPには本人を識別できる映像・音声・発話内容が含まれま�
 | セッション内のファイル | 内容 |
 | --- | --- |
 | `samples.jsonl` | 背景除去に成功したクリップごとの映像・音声パスと対応範囲。パスはセッションフォルダ基準 |
+| `speaker/video/30fps.mp4` | 話し手の30 fps動画。除外区間と重なるフレームは黒くし、音声は無音化 |
+| `speaker/transcript.txt` | 認識処理の区切りや発話の間をまたいでつないだ書き起こし本文（UTF-8） |
 | `speaker/audio.wav` | 16 kHz モノラル音声。除外区間は無音 |
 | `speaker/speech.csv`、`transcript.csv`、`words.csv` | 発話区間、文と単語の時刻・テキスト |
 | `speaker/audio/voice.csv`、`speaker/video/normalize.csv` | 基本周波数（f0_hz）、音量、発話確率、話し手の30 Hz特徴量 |
 | `listener/features/`、`listener/gaze/`、`listener/motion/` | 聞き手の特徴量、視線、遮蔽、動作 |
 | `listener/clips.csv`、`listener/background.csv`、`listener/background/*.mp4` | 切り出し範囲、背景処理結果、30 fpsの背景除去済みクリップ |
 | `listener/actions.json`、`labels.csv` | 完了したAI工程の動作観察と発話・反応の対応。clip_idで結合 |
+
+各サンプルの `speaker_video` と `transcript` はセッション全体の動画と本文を指します。
+除外区間がない場合は処理済みの話し手動画をそのまま収録します。除外区間がある場合は
+映像を再エンコードし、無音化済みのWAVから音声トラックを作ります。
+本文は時刻付きCSVから作るため、既存セッションもZIPを再作成すれば収録できます。
+書き起こしを除外した箇所だけは前後を改行で区切ります。
+新しい文字起こし処理では、除外前の全文もセッション内の `speaker/transcript/*-transcript.txt` に保存します。
 
 フレームは1始まりで終端を含みます。音声サンプルは0始まりで終端を含みません。
 音声の方が短い場合は音声末尾で範囲を切ります。除外区間と重なるクリップ、解析フレーム、

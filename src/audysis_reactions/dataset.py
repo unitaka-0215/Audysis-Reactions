@@ -2,14 +2,16 @@
 import csv
 import io
 import json
+import subprocess
 import threading
 import wave
 from datetime import datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
 from audysis_reactions import session
-from audysis_reactions.output import write_output
+from audysis_reactions.output import continuous_transcript, fps_output_path, write_output
 
 
 FPS = 30
@@ -52,6 +54,36 @@ def write_audio(archive: ZipFile, name: str, path: Path, exclusions: list[dict])
                         chunk[(left-first)*stride:(right-first)*stride] = bytes((right-left)*stride)
                 out.writeframesraw(chunk)
     return rate, count
+
+
+def write_speaker_video(archive: ZipFile, prefix: str, path: Path, cuts: list[dict]):
+    name = prefix + "speaker/video/30fps.mp4"
+    if not cuts:
+        archive.write(path, name, compress_type=ZIP_STORED)
+        return
+    if not path.is_file():
+        raise FileNotFoundError(2, "話し手の30fps動画がありません", str(path))
+
+    # Cover every frame intersecting [start_ms, end_ms), even for sub-frame cuts.
+    ranges = []
+    for cut in cuts:
+        first = cut["start_ms"] * FPS // 1000
+        last = (cut["end_ms"] * FPS - 1) // 1000
+        ranges.append(f"between(n,{first},{last})")
+    mask = "drawbox=color=black:t=fill:enable='" + "+".join(ranges) + "'"
+    with TemporaryDirectory(dir=path.parent) as folder:
+        # Only the already-muted WAV may supply audio for the exported video.
+        audio = archive.extract(prefix + "speaker/audio.wav", folder)
+        video = Path(folder) / "30fps.mp4"
+        result = subprocess.run([
+            "ffmpeg", "-nostdin", "-v", "error", "-i", str(path), "-i", audio,
+            "-map", "0:v:0", "-map", "1:a:0", "-map_metadata", "-1", "-map_chapters", "-1",
+            "-vf", mask, "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+            "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart", str(video),
+        ], capture_output=True, encoding="utf-8", errors="replace")
+        if result.returncode:
+            raise RuntimeError("話し手動画の除外処理に失敗しました。" + result.stderr.strip())
+        archive.write(video, name, compress_type=ZIP_STORED)
 
 
 def write_table(archive, name, path, keep, omit=()):
@@ -110,9 +142,22 @@ def export_session(archive: ZipFile, state: dict) -> dict:
     speaker = stems["speaker"]
     rate, sample_count = write_audio(archive, prefix + "speaker/audio.wav",
                                      root / "speaker/audio" / (speaker + ".wav"), cuts)
-    for folder, table in [("audio", "speech"), ("transcript", "transcript"), ("transcript", "words")]:
+    speaker_name = next(v["original_name"] for v in state["videos"] if v["role"] == "speaker")
+    write_speaker_video(archive, prefix, fps_output_path(speaker_name, root / "speaker/video"), cuts)
+    for folder, table in [("audio", "speech"), ("transcript", "words")]:
         path = root / "speaker" / folder / f"{speaker}-{table}.csv"
         write_table(archive, prefix + f"speaker/{table}.csv", path, segment_allowed)
+
+    parts = []
+
+    def keep_transcript(row):
+        keep = segment_allowed(row)
+        parts.append(row["text"] if keep else None)
+        return keep
+
+    transcript = root / "speaker/transcript" / f"{speaker}-transcript.csv"
+    write_table(archive, prefix + "speaker/transcript.csv", transcript, keep_transcript)
+    archive.writestr(prefix + "speaker/transcript.txt", continuous_transcript(parts))
 
     listener = stems["listener"]
     clips = {}
@@ -150,6 +195,7 @@ def export_session(archive: ZipFile, state: dict) -> dict:
         # Frame numbers are one-based and inclusive. WAV slices are zero-based and half-open.
         samples.append(json.dumps({
             "clip_id": clip_id, "video": "listener/" + name, "audio": "speaker/audio.wav",
+            "speaker_video": "speaker/video/30fps.mp4", "transcript": "speaker/transcript.txt",
             "start_frame": first, "end_frame": last, "random_negative": int(clip["random_negative"]),
             "audio_start_sample": min(sample_count, round((first - 1) * rate / FPS)),
             "audio_end_sample": min(sample_count, round(last * rate / FPS)),

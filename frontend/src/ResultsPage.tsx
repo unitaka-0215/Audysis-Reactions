@@ -74,7 +74,8 @@ function DatasetExport({ sessions }: { sessions: SessionState[] }) {
     <div className="review-summary">
       <h3>AI学習用データセット</h3>
       <p>全体確認済みの話し手・聞き手のペア（{count}件）を1つのZIPに保存します。</p>
-      <p className="note">除外区間の音声は無音にし、重なる動画クリップ・文字起こし・解析行は省きます。音声と人物映像を含むため、共有範囲にご注意ください。</p>
+      <p>話し手の30fps動画と、書き起こしをつないだ本文・時刻付きCSVも含みます。</p>
+      <p className="note">除外区間は話し手の映像を黒くし、音声を無音にします。重なる聞き手のクリップ・文字起こし・解析行は省きます。人物映像と音声の共有範囲にご注意ください。</p>
       <button type="button" disabled={busy || !count} onClick={create}>
         {busy ? '作成中…' : '学習用ZIPを作成'}
       </button>

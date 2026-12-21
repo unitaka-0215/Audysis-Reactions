@@ -9,6 +9,7 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 from audysis_reactions import dataset, session
+from audysis_reactions.output import continuous_transcript
 
 
 class DatasetTest(unittest.TestCase):
@@ -52,6 +53,9 @@ class DatasetTest(unittest.TestCase):
         subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "color=s=32x32:r=30",
                         "-frames:v", "3", str(video)], check=True)
         video.with_name("b.mp4").write_bytes(video.read_bytes())
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "color=white:s=32x32:r=30:d=2",
+                        "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+                        str(root / "speaker/video/speaker-30fps.mp4")], check=True)
         save("listener/actions/actions.json", json.dumps({
             "actions": [{"clip_id": "a", "video_path": "private"}, {"clip_id": "b"}], "actions_extra": []}))
         save("common/labels/labels.csv", "clip_id,utterance_start_ms,utterance_end_ms\na,0,100\na,980,999\nb,,\n")
@@ -59,7 +63,7 @@ class DatasetTest(unittest.TestCase):
 
     def test_combined_export(self):
         sid, root = self.make_session(True)
-        other, _ = self.make_session(False)
+        other, other_root = self.make_session(False)
         excluded, _ = self.make_session(False)
         session.set_excluded(excluded, True)
         session.update_review_exclusions(excluded, 100, 300)
@@ -85,6 +89,18 @@ class DatasetTest(unittest.TestCase):
             self.assertEqual(omitted["review_exclusions"], [{"start_ms": 100, "end_ms": 300}])
             self.assertFalse(any(name.startswith(excluded + "/") for name in archive.namelist()))
             sample = json.loads(archive.read(sid + "/samples.jsonl"))
+            self.assertEqual(archive.read(other + "/" + sample["speaker_video"]),
+                             (other_root / "speaker/video/speaker-30fps.mp4").read_bytes())
+            self.assertEqual(archive.read(sid + "/" + sample["transcript"]).decode(), "残す")
+            video = archive.extract(sid + "/" + sample["speaker_video"], self.root / "check")
+            pixels = subprocess.check_output(["ffmpeg", "-v", "error", "-i", video, "-vf", "scale=1:1",
+                                              "-pix_fmt", "gray", "-f", "rawvideo", "-"])
+            self.assertEqual(len(pixels), 60)
+            self.assertEqual([i for i, value in enumerate(pixels) if value < 20], [29, 30, 31, 32])
+            pcm = subprocess.check_output(["ffmpeg", "-v", "error", "-i", video, "-vn", "-ar", "16000",
+                                           "-ac", "1", "-f", "s16le", "-"])
+            self.assertTrue(any(pcm[8000:16000]))
+            self.assertFalse(any(pcm[32320:33600]))
             self.assertIn(sid + "/" + sample["video"], archive.namelist())
             self.assertEqual((sample["audio_start_sample"], sample["audio_end_sample"]), (0, 1600))
             last = json.loads(archive.read(other + "/samples.jsonl").splitlines()[-1])
@@ -99,6 +115,17 @@ class DatasetTest(unittest.TestCase):
             self.assertEqual(archive.read(sid + "/speaker/audio/voice.csv").splitlines()[1:], [b"1,0,a"])
             with wave.open(io.BytesIO(archive.read(sid + "/speaker/audio.wav"))) as wav:
                 self.assertEqual(wav.readframes(32000), b"ab"*15520 + bytes(4160) + b"ab"*14400)
+
+    def test_continuous_transcript(self):
+        self.assertEqual(continuous_transcript([]), "")
+        self.assertEqual(continuous_transcript(["今日", "は\n晴れ", "です。", None, "次の話です。"]),
+                         "今日は晴れです。\n次の話です。")
+        sid, root = self.make_session(False)
+        (root / "speaker/transcript/speaker-transcript.csv").write_text(
+            "start_ms,end_ms,text\n0,100,今日\n120,240,は晴れ\n1400,1700,です。\n", encoding="utf-8")
+        with ZipFile(dataset.create_dataset()["path"]) as archive:
+            self.assertEqual(archive.read(sid + "/speaker/transcript.txt").decode(), "今日は晴れです。")
+            self.assertEqual(len(archive.read(sid + "/speaker/transcript.csv").splitlines()), 4)
 
     def test_missing_file_and_excluded_session(self):
         sid, root = self.make_session(False)

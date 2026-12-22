@@ -3,15 +3,17 @@ import subprocess
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import ExitStack, closing
+from dataclasses import dataclass
 from pathlib import Path
 import cv2
 import mediapipe as mp
+import numpy as np
 import pandas as pd
 from audysis_reactions.output import write_output
 from audysis_reactions.video import create_landmarker, face_from_result, frame_features, calc_mode, speed_columns
 from audysis_reactions.video import calc_eye_features, save_normalize_csv, SPEED_FRAMES, POINTS, calc_head_angles
-from audysis_reactions.video import read_frames, DETECT_WORKERS, VIDEO_ENCODE_ARGS
+from audysis_reactions.video import read_frames, VIDEO_ENCODE_ARGS
 from audysis_reactions.body import create_pose_landmarker, create_hand_landmarker, detect_pose, detect_hands, assign_hands
 from audysis_reactions.body import body_features
 from audysis_reactions.body import BODY_SPEED_COLUMNS, BODY_COLUMNS, POSE_POINTS
@@ -152,63 +154,81 @@ class CalibratedScale:
             self.mode = calc_mode(self.values)
         return self.mode
 
-#30Hzでフレームを取得
+@dataclass
+class SourceFrame:
+    index: int
+    source_ms: float
+    image: np.ndarray
+    detection_ms: int
+    count: int
+
+
+def sampled_frames(frames):
+    """各30Hz時点で既に到着済みの最新フレームを使い、同一画像の連続使用をまとめる。"""
+    latest = None
+    tick = 0
+    for index, (frame, timestamp_ms) in enumerate(frames, 1):
+        if latest is None:
+            origin = timestamp_ms
+        else:
+            if timestamp_ms <= latest[1]:
+                continue
+            first = tick
+            while origin + tick * 1000 / SAMPLE_HZ < timestamp_ms:
+                tick += 1
+            if tick > first:
+                yield SourceFrame(*latest, round(origin + first * 1000 / SAMPLE_HZ), tick - first)
+        latest = (index, timestamp_ms, frame)
+    if latest is not None and origin + tick * 1000 / SAMPLE_HZ <= latest[1]:
+        yield SourceFrame(*latest, round(origin + tick * 1000 / SAMPLE_HZ), 1)
+
+
+def detect_frames(frames, face, pose, hands):
+    # 検出器ごとに1スレッドで時刻順を保証し、次の1枚だけを先行させる。
+    with ExitStack() as stack:
+        face_pool, pose_pool, hand_pool = [
+            stack.enter_context(ThreadPoolExecutor(max_workers=1)) for _ in range(3)
+        ]
+        pending = None
+        rgb = None
+        for source in sampled_frames(frames):
+            height, width = source.image.shape[:2]
+            rgb = cv2.cvtColor(source.image, cv2.COLOR_BGR2RGB, dst=rgb)
+            # mp.Image は生成時に画素をコピーするので変換用バッファは再利用できる。
+            image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+            ts = source.detection_ms
+            current = (source,
+                       face_pool.submit(timed, face.detect_for_video, image, ts),
+                       pose_pool.submit(timed, detect_pose, image, pose, ts, width, height),
+                       hand_pool.submit(timed, detect_hands, image, hands, ts, width, height))
+            if pending is not None:
+                yield pending
+            pending = current
+        if pending is not None:
+            yield pending
+
+
 class SpeakerStream:
-    def __init__(self, landmarker, pose_landmarker, hand_landmarker, parser, pool: ThreadPoolExecutor):
-        self.pool = pool
-        self.landmarker = landmarker
-        self.pose_landmarker = pose_landmarker
-        self.hand_landmarker = hand_landmarker
+    def __init__(self, parser):
         self.occlusion = OcclusionTracker(lambda frame, matrix: parse_face(parser, frame, matrix))
         self.iris_gaze = IrisGaze()
-        self.origin_ms: float | None = None
         self.tick = 0
-        self.received = 0
-        self.latest: tuple[int, float, object] | None = None
-        self.detected: tuple[int, list | None, object, list | None, dict, dict, dict] | None = None
         self.quality = FrameQuality()
         self.scale = CalibratedScale()
         self.filters: dict[str, OneEuroFilter] = {}
         self.history: deque[dict] = deque(maxlen = SPEED_FRAMES)
 
-    def tick_ms(self) -> float:
-        return self.origin_ms + self.tick * 1000 / SAMPLE_HZ
-
-    def receive(self, frame, timestamp_ms: float) -> list[dict]:
-        self.received += 1
-        if self.latest is not None and timestamp_ms <= self.latest[1]:
-            return []
-        if self.origin_ms is None:
-            self.origin_ms = timestamp_ms
-
-        rows = []
-        while self.latest is not None and self.tick_ms() < timestamp_ms:
-            rows.append(self.sample())
-        self.latest = (self.received, timestamp_ms, frame)
-        return rows
-
-    def finish(self) -> list[dict]:
-        rows = []
-        while self.latest is not None and self.tick_ms() <= self.latest[1]:
-            rows.append(self.sample())
-        return rows
-
     #現在フレームを解析する
-    def sample(self) -> dict:
+    def sample(self, source, jobs) -> dict:
         started = time.perf_counter()
         timing = dict.fromkeys(TIMING_COLUMNS)
-        index, source_ms, frame = self.latest
+        index, source_ms, frame = source.index, source.source_ms, source.image
         elapsed_ms = self.tick * 1000 / SAMPLE_HZ
 
-        fresh = self.detected is None or self.detected[0] != index
+        fresh = jobs is not None
         mark = started
         if fresh:
-            timestamp = round(self.tick_ms())
-            height, width = frame.shape[:2]
-            image = mp.Image(image_format = mp.ImageFormat.SRGB, data = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-            face_job = self.pool.submit(timed, self.landmarker.detect_for_video, image, timestamp)
-            pose_job = self.pool.submit(timed, detect_pose, image, self.pose_landmarker, timestamp, width, height)
-            hand_job = self.pool.submit(timed, detect_hands, image, self.hand_landmarker, timestamp, width, height)
+            face_job, pose_job, hand_job = jobs
             face_result, timing["time_face_ms"] = face_job.result()
             pose, pose_ms = pose_job.result()
             (hands, labels), hand_ms = hand_job.result()
@@ -226,8 +246,8 @@ class SpeakerStream:
             frontal = is_frontal(angles.get("yaw"), angles.get("pitch"))
             occlusion = self.occlusion.measure(frame, points, hand_arrays(hands), elapsed_ms / 1000, frontal)
             mark = lap(timing, "occlusion", mark)
-            self.detected = (index, landmarks, matrix, pose, hands, quality, occlusion)
-        _, landmarks, matrix, pose, hands, quality, occlusion = self.detected
+            self.detected = (landmarks, matrix, pose, hands, quality, occlusion)
+        landmarks, matrix, pose, hands, quality, occlusion = self.detected
 
         height, width = frame.shape[:2]
         self.scale.calibrating = elapsed_ms < CALIBRATION_SEC * 1000
@@ -298,7 +318,7 @@ class AlignedVideoWriter:
                 str(self.output_path),
             ]
             self.process = subprocess.Popen(command, stdin = subprocess.PIPE)
-        data = frame.tobytes()
+        data = memoryview(np.ascontiguousarray(frame)).cast("B")
         for _ in range(count):
             self.process.stdin.write(data)
 
@@ -317,13 +337,6 @@ class AlignedVideoWriter:
         if error_type is None and (self.process is None or self.process.returncode != 0):
             raise RuntimeError("30Hzの動画を作成できませんでした")
 
-def write_rows(writer: AlignedVideoWriter, stream: SpeakerStream, sample) -> list[dict]:
-    source = stream.latest
-    rows = sample()
-    if rows:
-        writer.write(source[2], len(rows))
-    return rows
-
 #フレームごとの特徴量を解析
 def analyze_speaker(path: Path, video_path: Path) -> pd.DataFrame:
     cap = cv2.VideoCapture(str(path))
@@ -335,12 +348,13 @@ def analyze_speaker(path: Path, video_path: Path) -> pd.DataFrame:
     try:
         with write_output(video_path) as temp_path, AlignedVideoWriter(path, temp_path) as writer, \
                 create_landmarker() as landmarker, create_pose_landmarker() as pose_landmarker, \
-                create_hand_landmarker() as hand_landmarker, ThreadPoolExecutor(DETECT_WORKERS) as pool, \
-                closing(read_frames(cap)) as frames:
-            stream = SpeakerStream(landmarker, pose_landmarker, hand_landmarker, parser, pool)
-            for frame, timestamp_ms in frames:
-                rows += write_rows(writer, stream, lambda: stream.receive(frame, timestamp_ms))
-            rows += write_rows(writer, stream, stream.finish)
+                create_hand_landmarker() as hand_landmarker, closing(read_frames(cap)) as frames, \
+                closing(detect_frames(frames, landmarker, pose_landmarker, hand_landmarker)) as detections:
+            stream = SpeakerStream(parser)
+            for source, *jobs in detections:
+                for offset in range(source.count):
+                    rows.append(stream.sample(source, jobs if offset == 0 else None))
+                writer.write(source.image, source.count)
             if not rows:
                 raise ValueError("フレームを取り出せませんでした")
     #使用中のVRAM数を返す

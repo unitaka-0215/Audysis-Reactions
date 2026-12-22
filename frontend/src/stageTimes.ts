@@ -52,5 +52,6 @@ export function stageTimes(sessions: SessionState[]) {
   const all = row()
   const concurrent = cpu.active === null || gpu.active === null || all.active === null
     ? null : Math.max(0, cpu.active + gpu.active - all.active)
-  return { cpu, gpu, all, concurrent, count: groups.length }
+  const sameDeviceOverlap = cpu.overlap === null || gpu.overlap === null ? null : cpu.overlap + gpu.overlap
+  return { cpu, gpu, all, concurrent, sameDeviceOverlap, count: groups.length }
 }

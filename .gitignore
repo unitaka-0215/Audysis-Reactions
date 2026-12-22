@@ -15,3 +15,6 @@ models/qwen3.5-9b/
 __pycache__/
 *.pyc
 .DS_Store
+
+# Local Codex review tools and VSIX packages
+/.codex-local/

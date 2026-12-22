@@ -9,6 +9,7 @@ import subprocess
 import threading
 import uuid
 from collections.abc import Iterator
+from concurrent.futures import CancelledError
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -522,6 +523,9 @@ def run_stage(session_id: str, stage_id: str, role: str, task, output_path: Path
         raise RuntimeError(stage_id + "の工程を開始できません")
     try:
         task()
+    except CancelledError:
+        reset_interrupted_stages([(session_id, stage_id, role)])
+        raise
     except LabelingPaused:
         reset_interrupted_stages([(session_id, stage_id, role)])
         return False
@@ -685,6 +689,12 @@ def list_queued_sessions() -> list[dict]:
                              "halt_reason": session["halt_reason"], "videos": videos})
         return sessions
 
+def check_queue_active(session_id: str, queue_id: str):
+    with open_db() as db:
+        if not db["sessions"].count_where("id = ? AND queue_id = ?", [session_id, queue_id]):
+            raise CancelledError("処理待ちから外れました")
+
+
 def finish_cpu_queue(session_id: str, queue_id: str):
     with locked_db() as db:
         session = next(db["sessions"].rows_where("id = ?", [session_id]), None)
@@ -710,7 +720,8 @@ def stop_all_queues():
 
 def has_processing() -> bool:
     with open_db() as db:
-        return db["session_stages"].count_where("status = 'processing'") > 0
+        return (db["session_stages"].count_where("status = 'processing'") > 0
+                or db["videos"].count_where("status = 'processing'") > 0)
 
 def has_active_sessions() -> bool:
     with open_db() as db:

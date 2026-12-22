@@ -1,8 +1,10 @@
 import sys
+import logging
 import math
 import queue
 import subprocess
 import threading
+import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -19,8 +21,6 @@ MODEL_PATH = "models/mediaPipeModels/face_landmarker.task"
 
 SPEED_FRAMES = 2
 HEAD_AXES = ["side", "up", "front", "pos"]
-
-DETECT_WORKERS = 3
 
 READ_AHEAD = 8
 
@@ -91,23 +91,65 @@ def get_video_info(path: str) -> dict:
   }
 
 VIDEO_ENCODE_ARGS = ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "19", "-b:v", "0", "-pix_fmt", "yuv420p"]
+CONVERSION_STALL_SEC = 120
+CONVERSION_POLL_SEC = 5
+
+
+def run_conversion(command: list[str], output: Path, check_active: Callable[[], None] | None = None):
+  if check_active:
+    check_active()
+  with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                        stderr=subprocess.PIPE) as process:
+    last_size = 0
+    last_progress = time.monotonic()
+    try:
+      while True:
+        try:
+          _, error = process.communicate(timeout=CONVERSION_POLL_SEC)
+          break
+        except subprocess.TimeoutExpired:
+          if check_active:
+            check_active()
+          size = output.stat().st_size if output.exists() else 0
+          now = time.monotonic()
+          if size > last_size:
+            last_progress = now
+            last_size = size
+          elif now - last_progress >= CONVERSION_STALL_SEC:
+            raise TimeoutError(f"聞き手30fps変換で{CONVERSION_STALL_SEC}秒間出力が増えていません"
+                               f"（{size}バイト、FFmpeg PID {process.pid}）")
+    except BaseException:
+      if process.poll() is None:
+        process.kill()
+      process.communicate()
+      raise
+    if process.returncode:
+      detail = error.decode("utf-8", errors="replace").strip()[-1000:]
+      raise RuntimeError(f"聞き手30fps変換に失敗しました（FFmpeg {process.returncode}）{detail}")
+    if not output.is_file() or not output.stat().st_size:
+      raise RuntimeError("聞き手30fps変換の出力が空です")
 
 #動画を30fpsに変換・保存する
-def convert_30fps(path: str | Path, output_dir: Path) -> Path:
+def convert_30fps(path: str | Path, output_dir: Path, check_active: Callable[[], None] | None = None) -> Path:
 
   input_path = Path(path)
   output_path = fps_output_path(input_path, output_dir)
 
-  with write_output(output_path) as temp_path:
-    command = [
-      "ffmpeg", "-y", "-v", "error",
-      "-i", str(input_path),
-      "-vf", "fps=30",
-      *VIDEO_ENCODE_ARGS,
-      "-c:a", "copy",
-      str(temp_path)
-    ]
-    subprocess.run(command, check = True)
+  for attempt in range(2):
+    try:
+      with write_output(output_path) as temp_path:
+        run_conversion([
+          "ffmpeg", "-nostdin", "-y", "-v", "error",
+          "-i", str(input_path), "-vf", "fps=30",
+          *VIDEO_ENCODE_ARGS, "-c:a", "copy", str(temp_path)
+        ], temp_path, check_active)
+        if check_active:
+          check_active()
+      break
+    except TimeoutError as error:
+      if attempt:
+        raise
+      logging.getLogger(__name__).warning("%s。変換を1回だけ再試行します", error)
 
   return output_path
 
@@ -141,13 +183,17 @@ def blendshape_features(result) -> dict:
   return {"bs_" + name: scores.get(name) for name in BLENDSHAPES}
 
 def face_from_result(result, frame) -> tuple[list[dict] | None, list | None]:
+  height, width = frame.shape[:2]
+  return face_from_dimensions(result, width, height)
+
+
+def face_from_dimensions(result, width: int, height: int) -> tuple[list[dict] | None, list | None]:
 
   if not result.face_landmarks:
     return None, None
 
   matrix = result.facial_transformation_matrixes[0]
 
-  height, width = frame.shape[:2]
   short_side = min(width, height)
 
   #num_faces = 1なので最初の顔だけを使う
@@ -279,8 +325,34 @@ def read_frames(cap) -> Iterator[tuple]:
         pass
 
 
+def listener_detections(frames, fps: float, face, pose, hands):
+  """検出器ごとの入力順を維持し、次の1フレームだけを先に処理する。"""
+  from audysis_reactions.body import detect_pose, detect_hands
+
+  with ThreadPoolExecutor(1) as face_pool, ThreadPoolExecutor(1) as pose_pool, ThreadPoolExecutor(1) as hand_pool:
+    pending = None
+    rgb = None
+    for index, (frame, _) in enumerate(frames, 1):
+      timestamp = int((index - 1) * 1000 / fps)
+      height, width = frame.shape[:2]
+      # mp.Image が画素をコピーするため、次の変換で同じRGBバッファを使える。
+      rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB, dst=rgb)
+      image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+      current = (
+          index, timestamp, width, height,
+          face_pool.submit(face.detect_for_video, image, timestamp),
+          pose_pool.submit(detect_pose, image, pose, timestamp, width, height),
+          hand_pool.submit(detect_hands, image, hands, timestamp, width, height),
+      )
+      if pending is not None:
+        yield pending
+      pending = current
+    if pending is not None:
+      yield pending
+
+
 def extract_timeseries(path:str) -> pd.DataFrame:
-  from audysis_reactions.body import create_pose_landmarker, create_hand_landmarker, detect_pose, detect_hands
+  from audysis_reactions.body import create_pose_landmarker, create_hand_landmarker
   from audysis_reactions.body import assign_hands, body_features, BODY_SPEED_COLUMNS
 
   cap = cv2.VideoCapture(path)
@@ -289,7 +361,6 @@ def extract_timeseries(path:str) -> pd.DataFrame:
   else:
     fps = cap.get(cv2.CAP_PROP_FPS)
 
-  frame_index = 1
   rows = []
   face_height_depth_values = []
 
@@ -300,18 +371,11 @@ def extract_timeseries(path:str) -> pd.DataFrame:
 
   try:
     with create_landmarker(blendshapes = True) as landmarker, create_pose_landmarker() as pose_landmarker, \
-        create_hand_landmarker() as hand_landmarker, ThreadPoolExecutor(DETECT_WORKERS) as pool, \
-        closing(read_frames(cap)) as frames:
-      for frame, _ in frames:
-        timestamp = int((frame_index - 1) * 1000 / fps)
-        video_height, video_width = frame.shape[:2]
-        image = mp.Image(image_format = mp.ImageFormat.SRGB, data = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-        face_job = pool.submit(landmarker.detect_for_video, image, timestamp)
-        pose_job = pool.submit(detect_pose, image, pose_landmarker, timestamp, video_width, video_height)
-        hand_job = pool.submit(detect_hands, image, hand_landmarker, timestamp, video_width, video_height)
-
+        create_hand_landmarker() as hand_landmarker, closing(read_frames(cap)) as frames, \
+        closing(listener_detections(frames, fps, landmarker, pose_landmarker, hand_landmarker)) as detections:
+      for frame_index, timestamp, video_width, video_height, face_job, pose_job, hand_job in detections:
         result = face_job.result()
-        landmarks, matrix = face_from_result(result, frame)
+        landmarks, matrix = face_from_dimensions(result, video_width, video_height)
         row = {"frame": frame_index, "timestamp_ms": timestamp, "success": landmarks is not None}
 
         row |= frame_features(landmarks, matrix, video_width, video_height, scale_by_all_frames)
@@ -322,7 +386,6 @@ def extract_timeseries(path:str) -> pd.DataFrame:
         hands, labels = hand_job.result()
         row |= body_features(pose, assign_hands(hands, labels, pose), min(video_width, video_height))
 
-        frame_index += 1
         rows.append(row)
   finally:
     cap.release()

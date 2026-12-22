@@ -2,21 +2,40 @@ export type Segment = { start_ms: number, end_ms: number, text: string }
 
 const MERGE_GAP_MS = 250
 const DISPLAY_PAD_MS = 100
+const MAX_DISPLAY_MS = 60_000
+
+
+function displayParts(segment: Segment): Segment[] {
+  const span = segment.end_ms - segment.start_ms
+  if (span <= MAX_DISPLAY_MS) return [segment]
+  const chars = Array.from(segment.text)
+  const count = Math.min(chars.length, Math.ceil(span / MAX_DISPLAY_MS))
+  if (count < 2) return [segment]
+  return Array.from({ length: count }, (_, i) => ({
+    start_ms: segment.start_ms + span * i / count,
+    end_ms: segment.start_ms + span * (i + 1) / count,
+    text: chars.slice(Math.floor(chars.length * i / count), Math.floor(chars.length * (i + 1) / count)).join(''),
+  }))
+}
 
 export function mergeSpeechSegments(segments: Segment[]): Segment[] {
   const merged: Segment[] = []
-  for (const segment of segments.toSorted((a, b) => a.start_ms - b.start_ms)) {
+  for (const segment of segments.flatMap(displayParts).sort((a, b) => a.start_ms - b.start_ms)) {
     const previous = merged.at(-1)
-    if (previous && segment.start_ms <= previous.end_ms + MERGE_GAP_MS) {
+    if (previous && segment.start_ms <= previous.end_ms + MERGE_GAP_MS &&
+        segment.end_ms - previous.start_ms <= MAX_DISPLAY_MS) {
       previous.end_ms = Math.max(previous.end_ms, segment.end_ms)
       previous.text += ' ' + segment.text
     } else {
       merged.push({ ...segment })
     }
   }
-  for (const segment of merged) {
-    segment.start_ms = Math.max(0, segment.start_ms - DISPLAY_PAD_MS)
-    segment.end_ms += DISPLAY_PAD_MS
+  let padStart = true
+  for (const [i, segment] of merged.entries()) {
+    if (padStart) segment.start_ms = Math.max(0, segment.start_ms - DISPLAY_PAD_MS)
+    const next = merged[i + 1]
+    padStart = !next || next.start_ms > segment.end_ms + MERGE_GAP_MS
+    segment.end_ms = padStart ? segment.end_ms + DISPLAY_PAD_MS : next.start_ms
   }
   return merged
 }

@@ -71,13 +71,10 @@ function DatasetExport({ sessions }: { sessions: SessionState[] }) {
   }
 
   return (
-    <div className="review-summary">
+    <div className="dataset-export">
       <h3>AI学習用データセット</h3>
-      <p>全体確認済みの話し手・聞き手のペア（{count}件）を1つのZIPに保存します。</p>
-      <p>話し手の30fps動画と、書き起こしをつないだ本文・時刻付きCSVも含みます。</p>
-      <p className="note">除外区間の発話も本文と発話関連CSVに残ります。学習にはCSVの excluded が 0 の行を使ってください。除外区間は話し手の映像を黒くし、音声を無音にします。重なる聞き手のクリップ・解析フレームは省きます。</p>
       <button type="button" disabled={busy || !count} onClick={create}>
-        {busy ? '作成中…' : '学習用ZIPを作成'}
+        {busy ? '作成中…' : `学習用ZIPを作成（${count}件）`}
       </button>
       {error && <p role="alert" className="status error">{error}</p>}
       {result && <p role="status" style={{ overflowWrap: 'anywhere' }}>{result}</p>}
@@ -136,7 +133,7 @@ function ResultsPage() {
       <div className="session-progress">
         {message && <p className="status error">{message}</p>}
         {!workerAlive && <p className="status warning">{WORKER_STOPPED_MESSAGE}</p>}
-        <ReviewSummary sessions={sessions} />
+        <TimeStatistics sessions={[...halted, ...finished]} />
         <DatasetExport sessions={sessions} />
 
         <h3 className="group-title">問題があり停止したセッション({halted.length})</h3>
@@ -151,7 +148,7 @@ function ResultsPage() {
           <SessionResult key={session.id} session={session} participants={participants} onParticipantsChanged={loadParticipants} />
         ))}
 
-        <TimeStatistics sessions={[...halted, ...finished]} />
+        <ReviewSummary sessions={sessions} />
       </div>
       <datalist id={PARTICIPANT_LIST_ID}>
         {participants.map((participant) => (

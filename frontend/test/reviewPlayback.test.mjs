@@ -2,6 +2,26 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { mergeSpeechSegments, speechAt, syncVideos } from '../src/reviewPlayback.ts'
 
+test('continuous speech switches at a segment boundary within a minute, including after a seek', () => {
+  const source = Array.from({ length: 13 }, (_, i) => ({
+    start_ms: i * 10000, end_ms: (i + 1) * 10000, text: String(i),
+  }))
+  const segments = mergeSpeechSegments(source)
+  assert.equal(speechAt(segments, 59.99), '0 1 2 3 4 5')
+  assert.equal(speechAt(segments, 60), '6 7 8 9 10 11')
+  assert.equal(speechAt(segments, 120), '12')
+  assert.equal(speechAt(segments, 15), '0 1 2 3 4 5')
+  assert.equal(source[0].text, '0')
+})
+
+test('a single long recognition segment keeps every character across display pages', () => {
+  const text = '長い発話です。🎙️'.repeat(50)
+  const pages = mergeSpeechSegments([{ start_ms: 0, end_ms: 124000, text }])
+  assert.equal(pages.length, 3)
+  assert.equal(pages.map(page => page.text).join(''), text)
+  assert.ok(pages.every(page => page.end_ms - page.start_ms <= 60200))
+})
+
 test('short pauses keep the combined transcript visible up to a 250 ms gap', () => {
   const segments = [
     { start_ms: 100, end_ms: 500, text: '今日は' },

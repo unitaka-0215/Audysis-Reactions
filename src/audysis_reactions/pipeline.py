@@ -1,6 +1,6 @@
 import subprocess
 import traceback
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from importlib.metadata import version
 from pathlib import Path
 from audysis_reactions import video, speaker_stream, speaker_audio, transcript, body, quality, face_parsing, face_parts, gaze
@@ -12,7 +12,7 @@ from audysis_reactions.transcript import process_transcript, transcript_output_p
 from audysis_reactions.video import convert_30fps, extract_timeseries, save_normalize_csv
 from audysis_reactions.video import fps_output_path, normalize_output_path
 from audysis_reactions.session import update_video_status, record_settings, session_dir, now
-from audysis_reactions.session import run_stage, is_stage_current, reset_stages, OUTPUT_FOLDERS, GPU_LOCK
+from audysis_reactions.session import run_stage, is_stage_current, reset_stages, OUTPUT_FOLDERS, GPU_LOCK, check_queue_active
 
 
 def get_ffmpeg_version() -> str | None:
@@ -216,7 +216,7 @@ def text_path(session_name: str, video_name: str) -> Path:
 
 
 #動画の前処理
-def process_video(session_id: str, session_name: str, role: str, video: dict):
+def process_video(session_id: str, session_name: str, role: str, video: dict, queue_id: str):
     video_id = video["id"]
     video_name = video["original_name"]
     input_path, output_dir, fps_path, csv_path = video_paths(session_name, role, video_name)
@@ -243,7 +243,12 @@ def process_video(session_id: str, session_name: str, role: str, video: dict):
         return
 
     update_video_status(video_id, "processing", "30fpsに変換中")
-    converted = run_stage(session_id, role + "_video", role, lambda: convert_30fps(input_path, output_dir), fps_path)
+    def check_active():
+        check_queue_active(session_id, queue_id)
+
+    converted = run_stage(session_id, role + "_video", role,
+                          lambda: convert_30fps(input_path, output_dir, check_active), fps_path)
+    check_active()
 
     def analyze():
         save_normalize_csv(extract_timeseries(str(fps_path)), video_name, output_dir, BODY_COLUMNS)
@@ -272,7 +277,9 @@ def process_role(session: dict, role: str):
     video = session["videos"][role]
     update_video_status(video["id"], "waiting", "待機中")
     try:
-        process_video(session["id"], session["name"], role, video)
+        process_video(session["id"], session["name"], role, video, session["queue_id"])
+    except CancelledError:
+        update_video_status(video["id"], "waiting", "待機中")
     except Exception as error:
         traceback.print_exc()
         update_video_status(video["id"], "error", "失敗", str(error))

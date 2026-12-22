@@ -12,26 +12,19 @@ def fps_output_path(path: str | Path, output_dir: Path) -> Path:
 def transcript_output_path(video_name: str, output_dir: Path) -> Path:
     return output_dir / (Path(video_name).stem + "-transcript.csv")
 
-
 def continuous_transcript(parts: Iterable[str | None]) -> str:
-    """Join Japanese recognition segments. None marks omitted speech."""
     result = []
-    omitted = False
     for part in parts:
         if part is None:
-            omitted = True
             continue
         text = "".join(line.strip() for line in part.splitlines())
         if not text:
             continue
         if result:
             left, right = result[-1][-1], text[0]
-            if omitted:
-                result.append("\n")
-            elif left.isascii() and left.isalpha() and right.isascii() and right.isalpha():
+            if left.isascii() and left.isalpha() and right.isascii() and right.isalpha():
                 result.append(" ")
         result.append(text)
-        omitted = False
     return "".join(result)
 
 

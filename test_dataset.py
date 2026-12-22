@@ -76,7 +76,7 @@ class DatasetTest(unittest.TestCase):
             self.assertIsNone(archive.testzip())
             manifest = json.loads(archive.read("manifest.json"))
             self.assertEqual(manifest["fps"], 30)
-            self.assertEqual(manifest["version"], 2)
+            self.assertEqual(manifest["version"], 3)
             entries = {row["id"]: row for row in manifest["sessions"]}
             self.assertFalse(entries[sid]["excluded"])
             self.assertEqual(entries[sid]["video_timing"]["anchors"][0]["delta_ms"], 20)
@@ -91,7 +91,7 @@ class DatasetTest(unittest.TestCase):
             sample = json.loads(archive.read(sid + "/samples.jsonl"))
             self.assertEqual(archive.read(other + "/" + sample["speaker_video"]),
                              (other_root / "speaker/video/speaker-30fps.mp4").read_bytes())
-            self.assertEqual(archive.read(sid + "/" + sample["transcript"]).decode(), "残す")
+            self.assertEqual(archive.read(sid + "/" + sample["transcript"]).decode(), "残す除外")
             video = archive.extract(sid + "/" + sample["speaker_video"], self.root / "check")
             pixels = subprocess.check_output(["ffmpeg", "-v", "error", "-i", video, "-vf", "scale=1:1",
                                               "-pix_fmt", "gray", "-f", "rawvideo", "-"])
@@ -111,7 +111,11 @@ class DatasetTest(unittest.TestCase):
                              (root / "listener/background/a.mp4").read_bytes())
             self.assertEqual(json.loads(archive.read(sid + "/listener/actions.json"))["actions"], [{"clip_id": "a"}])
             self.assertEqual(archive.read(sid + "/labels.csv").splitlines()[1:], [b"a,0,100"])
-            self.assertEqual(archive.read(sid + "/speaker/transcript.csv").decode().splitlines()[1:], ["0,100,残す"])
+            for table in ("transcript", "words", "speech"):
+                self.assertEqual(archive.read(sid + f"/speaker/{table}.csv").decode().splitlines(),
+                                 ["start_ms,end_ms,text,excluded", "0,100,残す,0", "950,1010,除外,1"])
+                self.assertEqual(archive.read(other + f"/speaker/{table}.csv").decode().splitlines()[-1],
+                                 "950,1010,除外,0")
             self.assertEqual(archive.read(sid + "/speaker/audio/voice.csv").splitlines()[1:], [b"1,0,a"])
             with wave.open(io.BytesIO(archive.read(sid + "/speaker/audio.wav"))) as wav:
                 self.assertEqual(wav.readframes(32000), b"ab"*15520 + bytes(4160) + b"ab"*14400)
@@ -119,13 +123,15 @@ class DatasetTest(unittest.TestCase):
     def test_continuous_transcript(self):
         self.assertEqual(continuous_transcript([]), "")
         self.assertEqual(continuous_transcript(["今日", "は\n晴れ", "です。", None, "次の話です。"]),
-                         "今日は晴れです。\n次の話です。")
+                         "今日は晴れです。次の話です。")
         sid, root = self.make_session(False)
         (root / "speaker/transcript/speaker-transcript.csv").write_text(
             "start_ms,end_ms,text\n0,100,今日\n120,240,は晴れ\n1400,1700,です。\n", encoding="utf-8")
+        session.update_review_exclusions(sid, 100, 1400)
         with ZipFile(dataset.create_dataset()["path"]) as archive:
             self.assertEqual(archive.read(sid + "/speaker/transcript.txt").decode(), "今日は晴れです。")
-            self.assertEqual(len(archive.read(sid + "/speaker/transcript.csv").splitlines()), 4)
+            self.assertEqual(archive.read(sid + "/speaker/transcript.csv").decode().splitlines()[1:],
+                             ["0,100,今日,0", "120,240,は晴れ,1", "1400,1700,です。,0"])
 
     def test_missing_file_and_excluded_session(self):
         sid, root = self.make_session(False)

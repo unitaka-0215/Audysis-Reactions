@@ -86,18 +86,23 @@ def write_speaker_video(archive: ZipFile, prefix: str, path: Path, cuts: list[di
         archive.write(video, name, compress_type=ZIP_STORED)
 
 
-def write_table(archive, name, path, keep, omit=()):
+def write_table(archive, name, path, keep, omit=(), *, keep_excluded=False):
     with path.open(encoding="utf-8-sig", newline="") as source:
         rows = csv.DictReader(source)
         if not rows.fieldnames:
             raise ValueError(f"解析表が空です。{path.name}")
         fields = [key for key in rows.fieldnames if key not in omit]
+        if keep_excluded and "excluded" not in fields:
+            fields.append("excluded")
         with archive.open(name, "w", force_zip64=True) as stream, io.TextIOWrapper(
                 stream, encoding="utf-8", newline="") as target:
             writer = csv.DictWriter(target, fields, extrasaction="ignore")
             writer.writeheader()
             for row in rows:
-                if keep(row):
+                included = keep(row)
+                if keep_excluded:
+                    row["excluded"] = int(not included)
+                if included or keep_excluded:
                     writer.writerow(row)
 
 
@@ -146,17 +151,16 @@ def export_session(archive: ZipFile, state: dict) -> dict:
     write_speaker_video(archive, prefix, fps_output_path(speaker_name, root / "speaker/video"), cuts)
     for folder, table in [("audio", "speech"), ("transcript", "words")]:
         path = root / "speaker" / folder / f"{speaker}-{table}.csv"
-        write_table(archive, prefix + f"speaker/{table}.csv", path, segment_allowed)
+        write_table(archive, prefix + f"speaker/{table}.csv", path, segment_allowed, keep_excluded=True)
 
     parts = []
 
-    def keep_transcript(row):
-        keep = segment_allowed(row)
-        parts.append(row["text"] if keep else None)
-        return keep
+    def collect_transcript(row):
+        parts.append(row["text"])
+        return segment_allowed(row)
 
     transcript = root / "speaker/transcript" / f"{speaker}-transcript.csv"
-    write_table(archive, prefix + "speaker/transcript.csv", transcript, keep_transcript)
+    write_table(archive, prefix + "speaker/transcript.csv", transcript, collect_transcript, keep_excluded=True)
     archive.writestr(prefix + "speaker/transcript.txt", continuous_transcript(parts))
 
     listener = stems["listener"]
@@ -242,7 +246,7 @@ def create_dataset() -> dict:
         with write_output(output) as temp:
             with ZipFile(temp, "w", compression=ZIP_DEFLATED, compresslevel=1) as archive:
                 rows = [export_session(archive, state) for state in states]
-                manifest = {"version": 2, "fps": FPS, "time_unit": "ms", "sessions": rows,
+                manifest = {"version": 3, "fps": FPS, "time_unit": "ms", "sessions": rows,
                             "excluded_sessions": [session_metadata(s) for s in excluded]}
                 archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
             if any(session.get_session_status(s["id"]) != s for s in states + excluded):

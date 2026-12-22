@@ -1,4 +1,5 @@
 import time
+from bisect import bisect_right
 from pathlib import Path
 import numpy as np
 import pandas as pd
@@ -17,9 +18,9 @@ WHISPER_BEAM_SIZE = 5
 
 RECEIVE_COLUMNS = ["confirmed_ms", "transcribe_ms", "received_ms", "received_frame"]
 SEGMENT_COLUMNS = ["transcript_segment", "speech_segment", "start_ms", "end_ms", "start_frame", "end_frame",
-                   "text", "avg_logprob", "no_speech_prob", "compression_ratio"] + RECEIVE_COLUMNS
+                   "text", "avg_logprob", "no_speech_prob", "compression_ratio"] + RECEIVE_COLUMNS + ["speech_segments"]
 WORD_COLUMNS = ["transcript_segment", "speech_segment", "start_ms", "end_ms", "start_frame", "end_frame",
-                "word", "probability"] + RECEIVE_COLUMNS
+                "word", "probability"] + RECEIVE_COLUMNS + ["speech_segments"]
 
 
 def words_output_path(video_name: str, output_dir: Path) -> Path:
@@ -33,43 +34,55 @@ def load_whisper() -> WhisperModel:
 def to_frame(ms: float) -> int:
     return int(ms * SAMPLE_HZ // 1000) + 1
 
-def timing(offset_ms: float, start_sec: float, end_sec: float) -> dict:
-    start_ms = round(offset_ms + start_sec * 1000, 3)
-    end_ms = round(offset_ms + end_sec * 1000, 3)
-    return {"start_ms": start_ms, "end_ms": end_ms, "start_frame": to_frame(start_ms), "end_frame": to_frame(end_ms)}
+# VADの区間は認識後の対応付けだけに使用する。区間の境界で文を切らない。
+def speech_timeline(speech: pd.DataFrame):
+    rows = list(speech.itertuples(index=False))
+    ends = [row.end_ms for row in rows]
 
-#発話区間の書き起こし
+    def timing(start_sec: float, end_sec: float) -> dict:
+        start = round(start_sec * 1000, 3)
+        end = round(end_sec * 1000, 3)
+        matches = []
+        for index in range(bisect_right(ends, start), len(rows)):
+            row = rows[index]
+            if row.start_ms >= max(end, start + 0.001):
+                break
+            matches.append(row)
+        primary = max(matches, key=lambda r: min(r.end_ms, end) - max(r.start_ms, start), default=None)
+        return {
+            "start_ms": start, "end_ms": end, "start_frame": to_frame(start), "end_frame": to_frame(end),
+            "speech_segment": int(primary.speech_segment) if primary else 0,
+            "speech_segments": "|".join(str(int(r.speech_segment)) for r in matches),
+            "confirmed_ms": max((r.confirmed_ms for r in matches), default=None),
+        }
+
+    return timing
+
+
+# セッション全体を一度に渡し、Whisper内部の認識窓をまたいで直前の文脈を使う。
 def transcribe(model: WhisperModel, samples: np.ndarray, speech: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     segments = []
     words = []
-    number = 0
-    received_ms = 0.0
-    for row in speech.itertuples():
-        begin = int(row.start_ms * AUDIO_SAMPLE_RATE // 1000)
-        end = int(row.end_ms * AUDIO_SAMPLE_RATE // 1000)
-        started = time.perf_counter()
-        results, _ = model.transcribe(
-            samples[begin:end], language = WHISPER_LANGUAGE, beam_size = WHISPER_BEAM_SIZE, word_timestamps = True,
-            vad_filter = False, condition_on_previous_text = False,
-        )
-        results = list(results)
-        transcribe_ms = (time.perf_counter() - started) * 1000
-
-        received_ms = max(row.confirmed_ms, received_ms) + transcribe_ms
-        receive = {"confirmed_ms": row.confirmed_ms, "transcribe_ms": round(transcribe_ms, 3),
-                   "received_ms": round(received_ms, 3), "received_frame": to_frame(received_ms)}
-
-        for result in results:
-            number += 1
-            segments.append({"transcript_segment": number, "speech_segment": row.speech_segment,
-                             **timing(row.start_ms, result.start, result.end),
-                             "text": result.text.strip(), "avg_logprob": result.avg_logprob,
-                             "no_speech_prob": result.no_speech_prob, "compression_ratio": result.compression_ratio,
-                             **receive})
-            for word in result.words or []:
-                words.append({"transcript_segment": number, "speech_segment": row.speech_segment,
-                              **timing(row.start_ms, word.start, word.end),
-                              "word": word.word.strip(), "probability": word.probability, **receive})
+    if not samples.size or not np.any(samples):
+        return pd.DataFrame(columns=SEGMENT_COLUMNS), pd.DataFrame(columns=WORD_COLUMNS)
+    timing = speech_timeline(speech)
+    duration_ms = len(samples) * 1000 / AUDIO_SAMPLE_RATE
+    started = time.perf_counter()
+    results, _ = model.transcribe(
+        samples, language=WHISPER_LANGUAGE, beam_size=WHISPER_BEAM_SIZE, word_timestamps=True,
+        vad_filter=False, condition_on_previous_text=True,
+    )
+    for number, result in enumerate(results, 1):
+        elapsed_ms = (time.perf_counter() - started) * 1000
+        received_ms = round(duration_ms + elapsed_ms, 3)
+        receive = {"transcript_segment": number, "transcribe_ms": round(elapsed_ms, 3),
+                   "received_ms": received_ms, "received_frame": to_frame(received_ms)}
+        segments.append({**receive, **timing(result.start, result.end),
+                         "text": result.text.strip(), "avg_logprob": result.avg_logprob,
+                         "no_speech_prob": result.no_speech_prob, "compression_ratio": result.compression_ratio})
+        for word in result.words or []:
+            words.append({**receive, **timing(word.start, word.end),
+                          "word": word.word.strip(), "probability": word.probability})
     return pd.DataFrame(segments, columns = SEGMENT_COLUMNS), pd.DataFrame(words, columns = WORD_COLUMNS)
 
 def save_csv(df: pd.DataFrame, path: Path):

@@ -473,9 +473,14 @@ def start_stage(session_id: str, stage_id: str, role: str) -> bool:
 
 #やり直す工程を待機に戻す
 def reset_stages(session_id: str, role: str, stage_ids: list[str]):
-    with open_db() as db:
+    with locked_db() as db:
         for stage_id in stage_ids:
             db["session_stages"].update((session_id, stage_id, role), {"status": "waiting", "ready_at": None})
+        if "transcript" in stage_ids:
+            # 発話番号が変わるため、旧文字起こしに依存する工程を再利用しない。
+            db.execute("""UPDATE session_stages SET status='waiting', ready_at=NULL
+                          WHERE session_id=? AND role='common' AND stage_id IN ('labels','review','dataset')""",
+                       [session_id])
         refresh_ready_stages(db, session_id)
         refresh_session(db, session_id)
 

@@ -15,7 +15,7 @@ from datetime import datetime
 from pathlib import Path
 from sqlite_utils import Database
 from audysis_reactions import config
-from audysis_reactions.output import fps_output_path, transcript_output_path, write_output
+from audysis_reactions.output import fps_output_path, transcript_output_path, write_output, Trim, NO_TRIM
 
 #セッションと記録の保存
 AUDYSIS_DIR = Path.home() / "Audysis-Output"
@@ -496,7 +496,11 @@ def reset_stages(session_id: str, role: str, stage_ids: list[str]):
         for stage_id in stage_ids:
             db["session_stages"].update((session_id, stage_id, role), {"status": "waiting", "ready_at": None})
 
-        if "transcript" in stage_ids:
+        if "features" in stage_ids:
+            db.execute("""UPDATE session_stages SET status='waiting', ready_at=NULL
+                          WHERE session_id=? AND role='listener'
+                          AND stage_id IN ('gaze','motion','clips','background','actions')""", [session_id])
+        if "transcript" in stage_ids or "features" in stage_ids:
             db.execute("""UPDATE session_stages SET status='waiting', ready_at=NULL
                           WHERE session_id=? AND role='common' AND stage_id IN ('labels','review','dataset')""",
                        [session_id])
@@ -978,16 +982,68 @@ def assign_participant(session_id: str, role: str, participant_id: str | None, s
 
     write_session_json(session_id)
 
+#動画のずれ補正結果を取得
+def sync_trim(sync: dict | None, role: str) -> Trim:
+    if not sync or "error" in sync:
+        return NO_TRIM
+    return sync["start_ms"][role], sync["duration_ms"]
+
+#処理後の動画時間の取得
+def video_durations(videos: list[dict], sync: dict | None = None) -> dict[str, int | None]:
+    return {
+        v["role"]: sync_trim(sync, v["role"])[1] or (round(v["duration_sec"] * 1000) if v["duration_sec"] else None)
+        for v in videos
+    }
+
 def video_timing(session: dict, videos: list[dict]) -> dict:
     saved = json.loads(session["video_timing"] or "{}")
-    durations = {v["role"]: round(v["duration_sec"] * 1000) if v["duration_sec"] else None for v in videos}
+    durations = video_durations(videos, saved.get("sync"))
     speaker, listener = durations.get("speaker"), durations.get("listener")
     return {
         "duration_ms": durations,
         "duration_delta_ms": listener - speaker if speaker is not None and listener is not None else None,
+        "sync": saved.get("sync"),
         "anchors": saved.get("anchors", []),
         "playback_extremes": saved.get("playback_extremes", {}),
     }
+
+#元の動画の長さ
+def load_durations(session_id: str) -> dict[str, int | None]:
+    with open_db() as db:
+        return video_durations(session_videos(db, session_id))
+
+def load_sync(session_id: str) -> dict | None:
+    with open_db() as db:
+        return json.loads(get_session(db, session_id)["video_timing"] or "{}").get("sync")
+
+#動画のずれ補正結果を保存
+def save_sync(session_id: str, sync: dict):
+    with locked_db() as db:
+        session = get_session(db, session_id)
+        timing = video_timing(session, session_videos(db, session_id))
+        durations = video_durations(session_videos(db, session_id), sync)
+        saved = {"sync": sync, "anchors": timing["anchors"], "playback_extremes": timing["playback_extremes"]}
+        values = {"updated_at": now()}
+
+        old, new = [{role: sync_trim(entry, role) for role in ROLE_LABELS} for entry in (timing["sync"], sync)]
+        if old != new:
+            shift = {role: old[role][0] - new[role][0] for role in ROLE_LABELS}
+            anchors = [{role + "_ms": point[role + "_ms"] + shift[role] for role in ROLE_LABELS} for point in saved["anchors"]]
+            saved["anchors"] = [
+                {**point, "delta_ms": point["listener_ms"] - point["speaker_ms"]} for point in anchors
+                if all(0 <= point[role + "_ms"] <= durations[role] for role in ROLE_LABELS)
+            ]
+            saved["playback_extremes"] = {}
+            limit = min(durations.values())
+            intervals = [
+                {"start_ms": max(entry["start_ms"] + min(shift.values()), 0),
+                 "end_ms": min(entry["end_ms"] + max(shift.values()), limit)}
+                for entry in json.loads(session["review_exclusions"] or "[]")
+            ]
+            values["review_exclusions"] = json.dumps([entry for entry in intervals if entry["start_ms"] < entry["end_ms"]])
+
+        db["sessions"].update(session_id, {**values, "video_timing": json.dumps(saved, ensure_ascii = False)})
+    write_session_json(session_id)
 
 
 def update_video_timing(session_id: str, speaker_ms: int, listener_ms: int,
@@ -1022,8 +1078,8 @@ def update_video_timing(session_id: str, speaker_ms: int, listener_ms: int,
                 raise ValueError("既存の対応点と時刻が重複または逆転しています。修正する点を先に削除してください")
             anchors.append(point)
             anchors.sort(key=lambda p: p["speaker_ms"])
-        saved = {"anchors": anchors, "playback_extremes": extremes}
-        db["sessions"].update(session_id, {"video_timing": json.dumps(saved), "updated_at": now()})
+        saved = {"sync": timing["sync"], "anchors": anchors, "playback_extremes": extremes}
+        db["sessions"].update(session_id, {"video_timing": json.dumps(saved, ensure_ascii = False), "updated_at": now()})
     write_session_json(session_id)
     return timing
 
@@ -1079,8 +1135,9 @@ def update_review_exclusions(session_id: str, start_ms: int, end_ms: int, remove
         if remove:
             intervals = [entry for entry in intervals if entry != interval]
         elif interval not in intervals:
-            durations = [v["duration_sec"] for v in session_videos(db, session_id) if v["duration_sec"]]
-            if not 0 <= start_ms < end_ms or not durations or end_ms > round(min(durations) * 1000):
+            timing = video_timing(session, session_videos(db, session_id))
+            durations = [ms for ms in timing["duration_ms"].values() if ms]
+            if not 0 <= start_ms < end_ms or not durations or end_ms > min(durations):
                 raise ValueError("動画の範囲内で開始位置より後に終了位置を指定してください")
             intervals.append(interval)
             intervals.sort(key=lambda entry: entry["start_ms"])

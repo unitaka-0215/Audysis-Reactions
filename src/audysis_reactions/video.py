@@ -15,7 +15,7 @@ import mediapipe as mp
 import pandas as pd
 from mediapipe.tasks.python import vision, BaseOptions
 from mediapipe.tasks.python.vision.face_landmarker import Blendshapes
-from audysis_reactions.output import fps_output_path, output_path_for, save_csv, write_output
+from audysis_reactions.output import fps_output_path, output_path_for, save_csv, write_output, trim_args, audio_args, Trim, NO_TRIM
 MODEL_PATH = "models/mediaPipeModels/face_landmarker.task"
 
 
@@ -144,18 +144,20 @@ def run_conversion(command: list[str], output: Path, check_active: Callable[[], 
       raise RuntimeError("聞き手30fps変換の出力が空です")
 
 #動画を30fpsに変換・保存する
-def convert_30fps(path: str | Path, output_dir: Path, check_active: Callable[[], None] | None = None) -> Path:
+def convert_30fps(path: str | Path, output_dir: Path, check_active: Callable[[], None] | None = None,
+                  trim: Trim = NO_TRIM) -> Path:
 
   input_path = Path(path)
   output_path = fps_output_path(input_path, output_dir)
+  fps_filter = "fps=30" if trim == NO_TRIM else "fps=30:start_time=0"
 
   for attempt in range(2):
     try:
       with write_output(output_path) as temp_path:
         run_conversion([
           "ffmpeg", "-nostdin", "-y", "-v", "error",
-          "-i", str(input_path), "-vf", "fps=30",
-          *VIDEO_ENCODE_ARGS, "-c:a", "copy", str(temp_path)
+          *trim_args(trim), "-i", str(input_path), "-vf", fps_filter,
+          *VIDEO_ENCODE_ARGS, *audio_args(trim), str(temp_path)
         ], temp_path, check_active)
         if check_active:
           check_active()

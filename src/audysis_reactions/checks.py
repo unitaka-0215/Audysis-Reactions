@@ -9,7 +9,7 @@ from audysis_reactions.listener_gaze import gaze_output_path
 from audysis_reactions.output import FPS
 from audysis_reactions.pipeline import video_paths, text_path
 from audysis_reactions.session import open_db, session_dir, session_videos, session_stage_list, record_check, release_hold
-from audysis_reactions.session import stage_definitions, CPU_STAGES, LATE_CPU_STAGES, ROLE_LABELS
+from audysis_reactions.session import stage_definitions, video_timing, CPU_STAGES, LATE_CPU_STAGES, ROLE_LABELS
 from audysis_reactions.video import detected
 
 #品質の基準
@@ -52,7 +52,13 @@ def load_session(session_id: str) -> tuple[dict, list[dict], list[dict]]:
         stages = session_stage_list(db, session_id)
         for stage in stages:
             stage["output_folder"] = definitions[stage["stage_id"]]["output_folder"]
-        return session, session_videos(db, session_id), stages
+        videos = session_videos(db, session_id)
+        timing = video_timing(session, videos)
+        session["sync"] = timing["sync"]
+        for video in videos:
+            duration = timing["duration_ms"][video["role"]]
+            video["duration_sec"] = duration / 1000 if duration else None
+        return session, videos, stages
 
 def has_output(session_name: str, stage: dict) -> bool:
     folder = session_dir(session_name) / stage["role"] / (stage["output_folder"] or "")
@@ -194,6 +200,24 @@ def negative_clip_items(session_name: str, videos: list[dict]) -> list[dict]:
         return [quality_item("聞き手の動きのないクリップ数", count >= target, f"{count}件(目標 {target}件以上)", video["role"])]
     return []
 
+#録画開始のずれの補正結果
+def sync_items(sync: dict | None) -> list[dict]:
+    label = "録画開始のずれ"
+    if sync is None:
+        return []
+    if "error" in sync:
+        return [quality_item(label, False, "補正していません(" + sync["error"] + ")")]
+
+    offset, drift = sync["offset_ms"], sync["drift_ms"]
+    if any(sync["start_ms"].values()):
+        detail = f"{abs(offset) / 1000:.2f}秒を補正(" + ("話し手" if offset < 0 else "聞き手") + "が先に開始)"
+    else:
+        detail = "補正不要(1フレーム未満)"
+    if drift is None:
+        return [quality_item(label, False, detail + "、前半と後半のずれを比べられません")]
+    steady = abs(drift) <= 1000 / FPS
+    return [quality_item(label, steady, detail + ("" if steady else f"、前半と後半で{abs(drift)}ms変化"))]
+
 def error_detail(errors: list[str], total: int) -> str:
     detail = f"{len(errors)} / {total}クリップ"
     if errors:
@@ -228,6 +252,7 @@ def check_cpu(session_id: str) -> list[dict]:
         for video in videos
     ]
     items += [stage_item(session["name"], stage, False) for stage in stages if stage["stage_id"] in CPU_STAGES]
+    items += sync_items(session["sync"])
     for video in videos:
         _, _, fps_path, csv_path = video_paths(session["name"], video["role"], video["original_name"])
         items.append(item(ROLE_LABELS[video["role"]] + "の30fps動画", fps_path.exists(), "" if fps_path.exists() else "ファイルがありません"))

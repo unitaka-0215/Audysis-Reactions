@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 import numpy as np
 import pandas as pd
-from audysis_reactions.output import write_output
+from audysis_reactions.output import write_output, trim_args, audio_args, Trim, NO_TRIM
 from audysis_reactions.video import create_landmarker, face_from_result, frame_features, calc_mode, speed_columns
 from audysis_reactions.video import calc_eye_features, save_normalize_csv, SPEED_FRAMES, POINTS, calc_head_angles
 from audysis_reactions.video import open_video, read_frames, detect_ahead, VIDEO_ENCODE_ARGS
@@ -181,29 +181,33 @@ class SourceFrame:
     count: int
 
 
-def sampled_frames(frames):
+def sampled_frames(frames, trim: Trim = NO_TRIM):
     """各30Hz時点で既に到着済みの最新フレームを使い、同一画像の連続使用をまとめる。"""
+    start_ms, duration_ms = trim
+    limit = math.inf if duration_ms is None else int(duration_ms * SAMPLE_HZ / 1000)
     latest = None
     tick = 0
     for index, (frame, timestamp_ms) in enumerate(frames, 1):
-        if latest is None:
-            origin = timestamp_ms
+        if latest is None or latest[1] < timestamp_ms <= start_ms:
+            origin = max(timestamp_ms, start_ms)
         else:
             if timestamp_ms <= latest[1]:
                 continue
             first = tick
-            while origin + tick * 1000 / SAMPLE_HZ < timestamp_ms:
+            while tick < limit and origin + tick * 1000 / SAMPLE_HZ < timestamp_ms:
                 tick += 1
             if tick > first:
-                yield SourceFrame(*latest, round(origin + first * 1000 / SAMPLE_HZ), tick - first)
+                yield SourceFrame(*latest, round(origin - start_ms + first * 1000 / SAMPLE_HZ), tick - first)
+            if tick >= limit:
+                return
         latest = (index, timestamp_ms, frame)
     if latest is not None and origin + tick * 1000 / SAMPLE_HZ <= latest[1]:
-        yield SourceFrame(*latest, round(origin + tick * 1000 / SAMPLE_HZ), 1)
+        yield SourceFrame(*latest, round(origin - start_ms + tick * 1000 / SAMPLE_HZ), 1)
 
 
 #話し手の動作検出
-def detect_frames(frames, face, pose, hands):
-    sources = (((source,), source.image, source.detection_ms) for source in sampled_frames(frames))
+def detect_frames(frames, face, pose, hands, trim: Trim = NO_TRIM):
+    sources = (((source,), source.image, source.detection_ms) for source in sampled_frames(frames, trim))
     return detect_ahead(sources, [
         lambda image, ts, width, height: timed(face.detect_for_video, image, ts),
         lambda image, ts, width, height: timed(detect_pose, image, pose, ts, width, height),
@@ -288,9 +292,10 @@ class SpeakerStream:
 
 #動画の書き出し
 class AlignedVideoWriter:
-    def __init__(self, input_path: Path, output_path: Path):
+    def __init__(self, input_path: Path, output_path: Path, trim: Trim = NO_TRIM):
         self.input_path = input_path
         self.output_path = output_path
+        self.trim = trim
         self.process = None
 
     def write(self, frame, count: int):
@@ -299,10 +304,10 @@ class AlignedVideoWriter:
             command = [
                 "ffmpeg", "-y", "-v", "error",
                 "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{width}x{height}", "-r", str(SAMPLE_HZ), "-i", "-",
-                "-i", str(self.input_path),
+                *trim_args(self.trim), "-i", str(self.input_path),
                 "-map", "0:v", "-map", "1:a?",
                 *VIDEO_ENCODE_ARGS,
-                "-c:a", "copy", "-shortest",
+                *audio_args(self.trim), "-shortest",
                 str(self.output_path),
             ]
             self.process = subprocess.Popen(command, stdin = subprocess.PIPE)
@@ -326,15 +331,15 @@ class AlignedVideoWriter:
             raise RuntimeError("30Hzの動画を作成できませんでした")
 
 #フレームごとの特徴量を解析
-def analyze_speaker(path: Path, video_path: Path) -> pd.DataFrame:
+def analyze_speaker(path: Path, video_path: Path, trim: Trim = NO_TRIM) -> pd.DataFrame:
     rows = []
     with open_video(path) as cap:
         parser = create_face_parser(PARSER_DEVICE)
         try:
-            with write_output(video_path) as temp_path, AlignedVideoWriter(path, temp_path) as writer, \
+            with write_output(video_path) as temp_path, AlignedVideoWriter(path, temp_path, trim) as writer, \
                     create_landmarker() as landmarker, create_pose_landmarker() as pose_landmarker, \
                     create_hand_landmarker() as hand_landmarker, closing(read_frames(cap)) as frames, \
-                    closing(detect_frames(frames, landmarker, pose_landmarker, hand_landmarker)) as detections:
+                    closing(detect_frames(frames, landmarker, pose_landmarker, hand_landmarker, trim)) as detections:
                 stream = SpeakerStream(parser)
                 for source, *jobs in detections:
                     for offset in range(source.count):
@@ -349,6 +354,6 @@ def analyze_speaker(path: Path, video_path: Path) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def process_speaker_video(input_path: Path, video_name: str, output_dir: Path, video_path: Path):
-    df = analyze_speaker(input_path, video_path)
+def process_speaker_video(input_path: Path, video_name: str, output_dir: Path, video_path: Path, trim: Trim = NO_TRIM):
+    df = analyze_speaker(input_path, video_path, trim)
     save_normalize_csv(df, video_name, output_dir, BODY_COLUMNS + QUALITY_COLUMNS + TIMING_COLUMNS)

@@ -4,7 +4,7 @@ from concurrent.futures import CancelledError, ThreadPoolExecutor
 from importlib.metadata import version
 from pathlib import Path
 from audysis_reactions import video, speaker_stream, speaker_audio, transcript, body, quality, face_parsing, face_parts, gaze
-from audysis_reactions import background
+from audysis_reactions import background, sync
 from audysis_reactions.body import BODY_COLUMNS
 from audysis_reactions.speaker_stream import process_speaker_video
 from audysis_reactions.speaker_audio import process_speaker_audio, voice_output_path
@@ -13,6 +13,13 @@ from audysis_reactions.video import convert_30fps, extract_timeseries, save_norm
 from audysis_reactions.video import fps_output_path, normalize_output_path
 from audysis_reactions.session import update_video_status, record_settings, session_dir, now
 from audysis_reactions.session import run_stage, is_stage_current, reset_stages, OUTPUT_FOLDERS, GPU_LOCK, check_queue_active
+from audysis_reactions.session import load_durations, load_sync, save_sync, sync_trim
+
+#動画ごとの前処理工程
+ROLE_STAGES = {
+    "speaker": ["speaker_video", "speaker_audio", "transcript"],
+    "listener": ["listener_video", "features"],
+}
 
 
 def get_ffmpeg_version() -> str | None:
@@ -62,7 +69,18 @@ def get_settings(ai_enabled: bool = True) -> dict:
             "fps": 30,
             "video_encode": video.VIDEO_ENCODE_ARGS,
             "encode_targets": "聞き手30fps変換・話し手30Hz動画・クリップ切出し・背景除去",
-            "audio": "copy",
+            "audio": "copy(録画開始のずれを補正した動画はaac 192k)",
+        },
+        "sync": {
+            "method": "両方の動画の音声の相互相関(GCC-PHAT)",
+            "sample_rate": sync.SYNC_SAMPLE_RATE,
+            "band_hz": sync.SYNC_BAND_HZ,
+            "piece_sec": sync.PIECE_SEC,
+            "min_peak_ratio": sync.MIN_PEAK_RATIO,
+            "min_peak_ratio_short": sync.MIN_PEAK_RATIO_SHORT,
+            "min_parts_ratio_short": sync.MIN_PARTS_RATIO_SHORT,
+            "short_sec": sync.SHORT_SEC,
+            "min_drift_strength": sync.MIN_DRIFT_STRENGTH,
         },
         "mediapipe": {
             "version": version("mediapipe"),
@@ -221,6 +239,7 @@ def process_video(session_id: str, session_name: str, role: str, video: dict, qu
     video_id = video["id"]
     video_name = video["original_name"]
     input_path, output_dir, fps_path, csv_path = video_paths(session_name, role, video_name)
+    trim = sync_trim(load_sync(session_id), role)
 
     if role == "speaker":
         analyzed = False
@@ -228,12 +247,12 @@ def process_video(session_id: str, session_name: str, role: str, video: dict, qu
             update_video_status(video_id, "processing", "GPU待ち")
             with GPU_LOCK:
                 update_video_status(video_id, "processing", "30Hzで逐次解析中")
-                task = lambda: process_speaker_video(input_path, video_name, output_dir, fps_path)
+                task = lambda: process_speaker_video(input_path, video_name, output_dir, fps_path, trim)
                 analyzed = run_stage(session_id, "speaker_video", role, task, fps_path, force = True)
 
         update_video_status(video_id, "processing", "音声を解析中")
         voice_path = audio_path(session_name, video_name)
-        task = lambda: process_speaker_audio(input_path, video_name, csv_path, voice_path.parent)
+        task = lambda: process_speaker_audio(input_path, video_name, csv_path, voice_path.parent, trim)
         voiced = run_stage(session_id, "speaker_audio", role, task, voice_path, force = analyzed)
 
         update_video_status(video_id, "processing", "文字起こし中")
@@ -248,7 +267,7 @@ def process_video(session_id: str, session_name: str, role: str, video: dict, qu
         check_queue_active(session_id, queue_id)
 
     converted = run_stage(session_id, role + "_video", role,
-                          lambda: convert_30fps(input_path, output_dir, check_active), fps_path)
+                          lambda: convert_30fps(input_path, output_dir, check_active, trim), fps_path)
     check_active()
 
     def analyze():
@@ -259,17 +278,48 @@ def process_video(session_id: str, session_name: str, role: str, video: dict, qu
     update_video_status(video_id, "done", "完了")
 
 
+#録画開始のずれを測る
+def measure_sync(session: dict, stale: dict[str, list[str]]) -> dict | None:
+    roles = [role for role, stage_ids in stale.items() if role + "_video" in stage_ids]
+    if len(stale) < 2 or not roles or (len(roles) < 2 and load_sync(session["id"])):
+        return None
+
+    videos = session["videos"]
+    for role in roles:
+        update_video_status(videos[role]["id"], "processing", "録画開始のずれを測定中")
+    try:
+        speaker, listener = [
+            video_paths(session["name"], role, videos[role]["original_name"])[0] for role in ("speaker", "listener")
+        ]
+        return sync.plan_sync(speaker, listener, load_durations(session["id"]))
+    finally:
+        for role in roles:
+            update_video_status(videos[role]["id"], "waiting", "待機中")
+
 #工程を待機状態にする
 def prepare_session(session: dict) -> list[str]:
     stale = {
         role: stale_stages(session["id"], session["name"], role, video["original_name"])
         for role, video in session["videos"].items()
     }
+    measured = measure_sync(session, stale)
+    if measured is not None:
+        try:
+            check_queue_active(session["id"], session["queue_id"])
+        except CancelledError:
+            return []
+        saved = load_sync(session["id"])
+        for role in stale:
+            if sync_trim(measured, role) != sync_trim(saved, role):
+                stale[role] = ROLE_STAGES[role]
+
     roles = [role for role, stage_ids in stale.items() if stage_ids]
     if roles:
         record_settings(session["id"], get_settings(session["ai_enabled"]))
     for role in roles:
         reset_stages(session["id"], role, stale[role])
+    if measured is not None:
+        save_sync(session["id"], measured)
     return roles
 
 

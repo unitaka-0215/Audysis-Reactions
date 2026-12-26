@@ -6,7 +6,7 @@ import numpy as np
 import onnxruntime as ort
 import pandas as pd
 import parselmouth
-from audysis_reactions.output import output_path_for, save_csv, write_output
+from audysis_reactions.output import output_path_for, save_csv, write_output, trim_args, Trim, NO_TRIM
 
 AUDIO_SAMPLE_RATE = 16000
 
@@ -36,11 +36,12 @@ speech_output_path = output_path_for("-speech.csv")
 voice_output_path = output_path_for("-voice.csv")
 
 #音声でーたの取り出し
-def extract_audio(input_path: Path, wav_path: Path):
+def extract_audio(input_path: Path, wav_path: Path, trim: Trim = NO_TRIM):
     with write_output(wav_path) as temp_path:
         command = [
-            "ffmpeg", "-y", "-v", "error", "-i", str(input_path),
-            "-map", "0:a:0", "-vn", "-ac", "1", "-ar", str(AUDIO_SAMPLE_RATE), "-c:a", "pcm_s16le",
+            "ffmpeg", "-y", "-v", "error", *trim_args(trim), "-i", str(input_path),
+            "-map", "0:a:0", "-vn", "-af", "aresample=async=1:first_pts=0",
+            "-ac", "1", "-ar", str(AUDIO_SAMPLE_RATE), "-c:a", "pcm_s16le",
             str(temp_path),
         ]
         result = subprocess.run(command, capture_output = True, text = True, encoding = "utf-8", errors = "replace")
@@ -193,9 +194,9 @@ def analyze_voice(samples: np.ndarray, timeline: pd.DataFrame) -> tuple[pd.DataF
     return voice, speech
 
 #発話特徴の結果を保存する
-def process_speaker_audio(input_path: Path, video_name: str, csv_path: Path, output_dir: Path):
+def process_speaker_audio(input_path: Path, video_name: str, csv_path: Path, output_dir: Path, trim: Trim = NO_TRIM):
     wav_path = wav_output_path(video_name, output_dir)
-    extract_audio(input_path, wav_path)
+    extract_audio(input_path, wav_path, trim)
     samples = load_wav(wav_path)
     timeline = pd.read_csv(csv_path, usecols = ["frame", "timestamp_ms"])
     voice, speech = analyze_voice(samples, timeline)

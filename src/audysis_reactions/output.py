@@ -7,6 +7,18 @@ from pathlib import Path
 #出力動画fps
 FPS = 30
 
+#動画の使う範囲
+Trim = tuple[int, int | None]
+NO_TRIM: Trim = (0, None)
+
+def trim_args(trim: Trim) -> list[str]:
+    start_ms, duration_ms = trim
+    args = ["-ss", f"{start_ms / 1000:.3f}"] if start_ms else []
+    return args + (["-t", f"{duration_ms / 1000:.3f}"] if duration_ms is not None else [])
+
+def audio_args(trim: Trim) -> list[str]:
+    return ["-c:a", "copy"] if trim == NO_TRIM else ["-c:a", "aac", "-b:a", "192k"]
+
 
 #動画名から出力先を決める
 def output_path_for(suffix: str) -> Callable[[str | Path, Path], Path]:

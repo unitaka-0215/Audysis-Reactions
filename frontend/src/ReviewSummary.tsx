@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { jsonRequest, loadJson } from './api'
-import { exclusionTotalMs, reviewWarnings, type ReviewInterval, type SessionState, type VideoTiming } from './sessionState'
+import { exclusionTotalMs, reviewWarnings, type ReviewInterval, type SessionState, type VideoSync, type VideoTiming } from './sessionState'
 
 function timestamp(ms: number) {
   const seconds = (ms % 60000 / 1000).toFixed(3).padStart(6, '0')
@@ -64,6 +64,16 @@ function signed(ms: number) {
   return `${ms > 0 ? '+' : ''}${ms} ms`
 }
 
+//録画開始のずれの補正結果
+function syncText(sync: VideoSync | null) {
+  if (!sync) return '録画開始のずれは補正していません。'
+  if ('error' in sync) return `録画開始のずれは補正していません（${sync.error}）。`
+  const { speaker, listener } = sync.start_ms
+  if (!speaker && !listener) return '録画開始のずれは1フレーム未満のため、補正していません。'
+  const role = speaker ? '話し手' : '聞き手'
+  return `録画開始のずれを補正済みです（${role}の動画の先頭 ${((speaker || listener) / 1000).toFixed(2)}秒を省略）。`
+}
+
 function TimingEditor({ timing, url, current, seek }: {
   timing: VideoTiming, url: string, current: number, seek: (seconds: number) => void
 }) {
@@ -96,7 +106,8 @@ function TimingEditor({ timing, url, current, seek }: {
   return (
     <details>
       <summary>動画のずれ（対応点 {anchors.length}件・長さの差 {signed(timing.duration_delta_ms ?? 0)}）</summary>
-      <p>同じ出来事が映る時刻をそれぞれ指定してください。差は聞き手の時刻から話し手の時刻を引いた値です。再生や学習データの時刻は変更しません。</p>
+      <p>{syncText(timing.sync)}</p>
+      <p>ずれが残っている場合は、同じ出来事が映る時刻をそれぞれ指定してください。差は聞き手の時刻から話し手の時刻を引いた値です。対応点は記録だけで、再生や学習データの時刻は変更しません。</p>
       <form className="review-controls" onSubmit={event => {
         event.preventDefault()
         if (speaker !== '' && listener !== '') save(speaker, listener)

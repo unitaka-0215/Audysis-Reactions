@@ -61,7 +61,7 @@ class ListenerConversionTest(unittest.TestCase):
         session.queue_session(sid)
         state, = session.list_queued_sessions()
 
-        def cancel(path, folder, check_active):
+        def cancel(path, folder, check_active, trim):
             check_active()
             session.stop_all_queues()
             check_active()

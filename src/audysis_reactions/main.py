@@ -3,16 +3,17 @@ import shutil
 import time
 import traceback
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
 from fastapi import FastAPI, UploadFile, HTTPException, Query
 from fastapi.responses import FileResponse
-from audysis_reactions.session import review_transcript, review_videos, update_review_exclusions, update_video_timing
 from pydantic import BaseModel
-from pathlib import Path
 from audysis_reactions.session import init_db, register_session, queue_session, get_session_status, list_session_ids
-from audysis_reactions.session import list_waiting_sessions, reset_all, has_active_sessions, pair_videos
-from audysis_reactions.session import stop_all_queues, has_processing
+from audysis_reactions.session import list_waiting_sessions, reset_all, pair_videos, stop_all_queues, has_processing
 from audysis_reactions.session import worker_alive, reset_interrupted_stages, requeue_session, set_excluded
 from audysis_reactions.session import list_participants, create_participant, assign_participant
+from audysis_reactions.session import review_transcript, review_videos, update_review_exclusions, update_video_timing
 from audysis_reactions.session import UPLOAD_TMP_DIR, ROLE_LABELS, CPU_STAGES
 from audysis_reactions.checks import continue_session
 from audysis_reactions.dataset import create_dataset
@@ -23,6 +24,14 @@ init_db()
 
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v"}
 RESET_WAIT_SEC = 30
+
+#入力エラーの返答
+@contextmanager
+def http_error(status_code: int) -> Iterator[None]:
+    try:
+        yield
+    except ValueError as error:
+        raise HTTPException(status_code = status_code, detail = str(error)) from error
 
 def list_videos(folder: Path) -> list[Path]:
     return sorted(path for path in folder.iterdir() if path.is_file() and path.suffix.lower() in VIDEO_EXTENSIONS)
@@ -141,10 +150,8 @@ class TimingPoint(BaseModel):
 
 @app.post("/api/review/sessions/{session_id}/timing")
 def edit_video_timing(session_id: str, point: TimingPoint):
-    try:
+    with http_error(400):
         return update_video_timing(session_id, point.speaker_ms, point.listener_ms, point.remove, point.playback)
-    except ValueError as error:
-        raise HTTPException(status_code=400, detail=str(error)) from error
 
 class ReviewInterval(BaseModel):
     start_ms: int
@@ -153,10 +160,8 @@ class ReviewInterval(BaseModel):
 
 @app.post("/api/review/sessions/{session_id}/exclusions")
 def edit_review_exclusions(session_id: str, interval: ReviewInterval):
-    try:
+    with http_error(400):
         return update_review_exclusions(session_id, interval.start_ms, interval.end_ms, interval.remove)
-    except ValueError as error:
-        raise HTTPException(status_code=400, detail=str(error))
 
 @app.get("/api/review/sessions/{session_id}/transcript")
 def read_review_transcript(session_id: str):
@@ -187,10 +192,8 @@ def run_session_action(session_id: str, action: str):
     handler = SESSION_ACTIONS.get(action)
     if handler is None:
         raise HTTPException(status_code = 404, detail = "操作が見つかりません")
-    try:
+    with http_error(409):
         handler(session_id)
-    except ValueError as error:
-        raise HTTPException(status_code = 409, detail = str(error))
     return {"done": True}
 
 #参加者・割り当ての入力
@@ -208,17 +211,13 @@ def read_participants():
 
 @app.post("/api/participants")
 def add_participant(request: ParticipantRequest):
-    try:
+    with http_error(400):
         return create_participant(request.name, request.note)
-    except ValueError as error:
-        raise HTTPException(status_code = 400, detail = str(error))
 
 @app.put("/api/sessions/{session_id}/videos/{role}/participant")
 def update_participant(session_id: str, role: str, request: AssignRequest):
-    try:
+    with http_error(404):
         assign_participant(session_id, role, request.participant_id, request.submission_no)
-    except ValueError as error:
-        raise HTTPException(status_code = 404, detail = str(error))
     return {"done": True}
 
 #セッションの出力を削除する
@@ -259,10 +258,8 @@ def start_process_folders(request: FolderRequest):
 
         folders[role] = list_videos(folder)
 
-    try:
+    with http_error(400):
         pairs, unmatched = pair_videos(folders)
-    except ValueError as error:
-        raise HTTPException(status_code = 400, detail = str(error))
 
     if not pairs:
         raise HTTPException(status_code = 400, detail = "組になる話し手と聞き手の動画が見つかりません")

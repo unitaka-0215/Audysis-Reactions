@@ -74,14 +74,19 @@ export type VideoTiming = {
   playback_extremes: Partial<Record<'positive' | 'negative', TimingPoint>>
 }
 
-export function exclusionTotalMs(intervals: ReviewInterval[]) {
+//重複の合計数
+export function unionLength(spans: { start: number, end: number }[]) {
   let total = 0
-  let end = 0
-  for (const interval of intervals.toSorted((a, b) => a.start_ms - b.start_ms)) {
-    total += Math.max(0, interval.end_ms - Math.max(end, interval.start_ms))
-    end = Math.max(end, interval.end_ms)
+  let end = -Infinity
+  for (const span of spans.toSorted((a, b) => a.start - b.start)) {
+    total += Math.max(0, span.end - Math.max(end, span.start))
+    end = Math.max(end, span.end)
   }
   return total
+}
+
+export function exclusionTotalMs(intervals: ReviewInterval[]) {
+  return unionLength(intervals.map(({ start_ms, end_ms }) => ({ start: start_ms, end: end_ms })))
 }
 
 export type SessionState = {
@@ -140,6 +145,8 @@ export const DEVICE_LABELS: Record<Device, string> = {
   gpu: 'GPU',
 }
 
+export const CHECK_STEPS: CheckStep[] = ['cpu', 'gpu', 'overall']
+
 export const CHECK_LABELS: Record<CheckStep, string> = {
   cpu: 'CPU処理の確認',
   gpu: 'GPU処理の確認',
@@ -164,7 +171,7 @@ export function reviewWarnings(session: SessionState) {
   const warnings = session.videos.flatMap(video =>
     video.warnings.map(message => ROLE_LABELS[video.role] + '・' + message),
   )
-  for (const step of ['cpu', 'gpu', 'overall'] as const) {
+  for (const step of CHECK_STEPS) {
     for (const item of session.checks[step]?.items ?? []) {
       if (item.status !== 'warn' && item.status !== 'ng') continue
       const source = item.role ? ROLE_LABELS[item.role] : CHECK_LABELS[step]
@@ -192,10 +199,19 @@ export function clipsText(stage: StageState): string | null {
   return stage.clips_total === null ? null : (stage.clips_done ?? 0) + ' / ' + stage.clips_total + ' クリップ'
 }
 
+//区分付きの工程名
+export function stageLabel(stage: StageState): string {
+  return stage.label + '(' + ROLE_LABELS[stage.role] + ')'
+}
+
+export function isFinished(stage: StageState): boolean {
+  return stage.status === 'done' || stage.status === 'error'
+}
+
 function toItem({ session, stage }: QueueItem): DisplayItem {
   return {
     key: session.id + '/' + stage.stage_id + '/' + stage.role,
-    label: stage.label + '(' + ROLE_LABELS[stage.role] + ')',
+    label: stageLabel(stage),
     status: stage.status,
     startedAt: stage.started_at,
     estimatedSec: stage.estimated_sec,
@@ -214,7 +230,7 @@ export function formatSeconds(seconds: number): string {
 function executionOrder(sessions: SessionState[]): QueueItem[] {
   const items = sessions.flatMap((session, sessionIndex) =>
     session.stages
-      .filter((stage) => stage.runnable && stage.status !== 'done' && stage.status !== 'error')
+      .filter((stage) => stage.runnable && !isFinished(stage))
       .map((stage) => ({ session, stage, sessionIndex })),
   )
   const orderKey = ({ stage, sessionIndex }: (typeof items)[number]) =>

@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { errorDetail, jsonRequest } from './api'
 import type { Participant, VideoState } from './sessionState'
 
 export const PARTICIPANT_LIST_ID = 'participant-options'
@@ -14,14 +15,9 @@ function findParticipant(participants: Participant[], text: string): Participant
 }
 
 async function sendJson(url: string, method: string, body: object) {
-  const response = await fetch(url, {
-    method,
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  })
-  const result = await response.json().catch(() => ({}))
-  if (!response.ok) throw new Error(result.detail ?? '保存できませんでした')
-  return result
+  const response = await fetch(url, jsonRequest(method, body))
+  if (!response.ok) throw new Error(await errorDetail(response, '保存できませんでした'))
+  return response.json()
 }
 
 type Props = {

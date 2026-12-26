@@ -4,19 +4,26 @@ from collections.abc import Callable
 from pathlib import Path
 import pandas as pd
 from audysis_reactions import actions, labels
+from audysis_reactions.clips import clips_output_path, negative_target
 from audysis_reactions.listener_gaze import gaze_output_path
+from audysis_reactions.output import FPS
 from audysis_reactions.pipeline import video_paths, text_path
 from audysis_reactions.session import open_db, session_dir, session_videos, session_stage_list, record_check, release_hold
-from audysis_reactions.session import CPU_STAGES, LATE_CPU_STAGES, ROLE_LABELS
+from audysis_reactions.session import stage_definitions, CPU_STAGES, LATE_CPU_STAGES, ROLE_LABELS
+from audysis_reactions.video import detected
 
 #品質の基準
 MIN_FACE_RATE = 0.9
 MAX_FRAME_GAP_SEC = 1.0
 MAX_DURATION_GAP_SEC = 1.0
-OUTPUT_FPS = 30
 MAX_GAZE_MISSING_RATE = 0.3
 MAX_BLENDSHAPE_MISSING_RATE = 0.1
 MAX_OCCLUDED_RATE = 0.3
+
+MIN_AVG_LOGPROB = -1.0
+SILENT_TEXT_SEC = 1.0
+SPARSE_TEXT_SEC = 5.0
+MIN_CHARS_PER_SEC = 1.0
 
 PART_LABELS = {
     "eye_right": "右目", "eye_left": "左目", "brow_right": "右眉", "brow_left": "左眉", "nose": "鼻",
@@ -41,10 +48,10 @@ def quality_item(label: str, ok: bool, detail: str, role: str | None = None) -> 
 def load_session(session_id: str) -> tuple[dict, list[dict], list[dict]]:
     with open_db() as db:
         session = db["sessions"].get(session_id)
-        folders = {stage["id"]: stage["output_folder"] for stage in db["stages"].rows}
+        definitions = stage_definitions(db)
         stages = session_stage_list(db, session_id)
         for stage in stages:
-            stage["output_folder"] = folders[stage["stage_id"]]
+            stage["output_folder"] = definitions[stage["stage_id"]]["output_folder"]
         return session, session_videos(db, session_id), stages
 
 def has_output(session_name: str, stage: dict) -> bool:
@@ -67,18 +74,15 @@ def frame_count_item(video: dict, frame_count: int) -> dict:
     label = ROLE_LABELS[video["role"]] + "のフレーム数"
     if not video["duration_sec"]:
         return item(label, False, "動画の長さが不明です")
-    expected = video["duration_sec"] * OUTPUT_FPS
-    ok = abs(frame_count - expected) <= MAX_FRAME_GAP_SEC * OUTPUT_FPS
+    expected = video["duration_sec"] * FPS
+    ok = abs(frame_count - expected) <= MAX_FRAME_GAP_SEC * FPS
     return quality_item(label, ok, str(frame_count) + " / 想定 " + str(round(expected)) + "フレーム", video["role"])
 
 #検出コマの割合
 def face_rate_item(video: dict, df: pd.DataFrame) -> dict:
-    rate = (df["success"].astype(str) == "True").mean() if len(df) else 0.0
+    rate = detected(df).mean() if len(df) else 0.0
     detail = f"{rate:.1%}(基準 {MIN_FACE_RATE:.0%}以上)"
     return quality_item(ROLE_LABELS[video["role"]] + "の顔検出率", rate >= MIN_FACE_RATE, detail, video["role"])
-
-def detected(df: pd.DataFrame) -> pd.Series:
-    return df["success"].astype(str) == "True"
 
 #視線の欠損割合
 def gaze_missing_item(video: dict, df: pd.DataFrame) -> dict:
@@ -134,6 +138,27 @@ def transcript_item(session_name: str, video: dict) -> dict:
         detail += "(先頭: " + texts.iloc[0][:30] + ")"
     return quality_item(label, chars > 0, detail, video["role"])
 
+#誤認識の可能性がある文
+def transcript_doubt_items(session_name: str, video: dict) -> list[dict]:
+    path = text_path(session_name, video["original_name"])
+    if not path.exists():
+        return []
+    df = pd.read_csv(path)
+    seconds = (df["end_ms"] - df["start_ms"]) / 1000
+    chars = df["text"].fillna("").astype(str).str.len()
+    reasons = {
+        "信頼度が低い": df["avg_logprob"] < MIN_AVG_LOGPROB,
+        "発話のない時間": (df["speech_segment"] == 0) & (seconds >= SILENT_TEXT_SEC),
+        "長さに対して文字が少ない": (seconds >= SPARSE_TEXT_SEC) & (chars < seconds * MIN_CHARS_PER_SEC),
+    }
+    doubtful = pd.concat(reasons, axis = 1).any(axis = 1)
+    detail = f"{int(doubtful.sum())} / {len(df)}区間"
+    if doubtful.any():
+        first = int(df.loc[doubtful, "start_ms"].iloc[0] // 1000)
+        counts = "・".join(f"{reason} {int(flags.sum())}" for reason, flags in reasons.items() if flags.any())
+        detail += f"({counts}、最初 {first // 60}:{first % 60:02d})"
+    return [quality_item("文字起こしの誤認識の疑い", not doubtful.any(), detail, video["role"])]
+
 def csv_items(session_name: str, video: dict, csv_path: Path) -> list[dict]:
     if not csv_path.exists():
         return [item(ROLE_LABELS[video["role"]] + "の解析CSV", False, "ファイルがありません")]
@@ -141,6 +166,7 @@ def csv_items(session_name: str, video: dict, csv_path: Path) -> list[dict]:
     items = [frame_count_item(video, len(df)), face_rate_item(video, df)]
     if video["role"] == "speaker":
         items += [gaze_missing_item(video, df), occlusion_item(video, df), transcript_item(session_name, video)]
+        items += transcript_doubt_items(session_name, video)
     else:
         items.append(blendshape_missing_item(video, df))
     return items
@@ -154,6 +180,18 @@ def listener_gaze_items(session_name: str, videos: list[dict]) -> list[dict]:
             return []
         df = pd.read_csv(path)
         return [gaze_missing_item(video, df), occlusion_item(video, df)]
+    return []
+
+#動きのないクリップ
+def negative_clip_items(session_name: str, videos: list[dict]) -> list[dict]:
+    for video in videos:
+        path = clips_output_path(video["original_name"], session_dir(session_name) / "listener" / "clips")
+        if video["role"] != "listener" or not path.exists():
+            continue
+        df = pd.read_csv(path)
+        count = int(df["random_negative"].sum())
+        target = negative_target(len(df) - count)
+        return [quality_item("聞き手の動きのないクリップ数", count >= target, f"{count}件(目標 {target}件以上)", video["role"])]
     return []
 
 def error_detail(errors: list[str], total: int) -> str:
@@ -205,7 +243,8 @@ def check_gpu(session_id: str) -> list[dict]:
     target = {"session_id": session_id, "session_name": session["name"]}
     extra = [] if any(s["stage_id"] == "labels" and s["status"] == "skipped" for s in stages) else [
         actions_error_item(target), labels_error_item(target)]
-    return items + listener_gaze_items(session["name"], videos) + [entry for entry in extra if entry]
+    items += listener_gaze_items(session["name"], videos) + negative_clip_items(session["name"], videos)
+    return items + [entry for entry in extra if entry]
 
 #処理全体の結果確認
 def check_overall(session_id: str) -> list[dict]:

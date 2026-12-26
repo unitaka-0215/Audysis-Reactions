@@ -7,6 +7,8 @@ from pathlib import Path
 ROOT_DIR = Path(__file__).resolve().parents[2]
 
 STOP_WAIT_SEC = 10
+
+STOPPED_CODES = (0, 130, -2, -1073741510, 3221225786)
 LOG = logging.getLogger(__name__)
 
 
@@ -59,7 +61,7 @@ def main():
         while True:
             code = processes["worker"].poll()
             if code is not None:
-                if code not in (0, 130, -2, -1073741510, 3221225786) and not worker_restarted:
+                if code not in STOPPED_CODES and not worker_restarted:
                     from audysis_reactions.session import HEARTBEAT_TIMEOUT_SEC
                     worker_restarted = True
                     LOG.error("workerが異常終了しました (終了コード %s)。登録の失効後に一度だけ再起動します", code)

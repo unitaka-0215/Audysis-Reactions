@@ -6,11 +6,13 @@ import threading
 import time
 import traceback
 from audysis_reactions.checks import advance_after_cpu, advance_after_gpu
+from audysis_reactions.dev import STOPPED_CODES
 from audysis_reactions.gpu_tasks import GPU_TASKS
 from audysis_reactions.pipeline import prepare_session, preprocess_session
 from audysis_reactions.session import init_db, claim_worker, beat_worker, release_worker
 from audysis_reactions.session import list_queued_sessions, finish_cpu_queue, finish_queue
 from audysis_reactions.session import list_stages, find_stage_targets, is_stage_current, reset_interrupted_stages
+from audysis_reactions.session import check_stage, finish_stage
 from audysis_reactions.session import HEARTBEAT_TIMEOUT_SEC, LATE_CPU_STAGES, GPU_LOCK, AI_STAGES
 
 POLL_SEC = 1
@@ -18,6 +20,8 @@ HEARTBEAT_SEC = 3
 
 gpu_process: subprocess.Popen | None = None
 gpu_queue_ids: dict[str, str] = {}
+crashed_keys: set[tuple[str, str, str]] = set()
+stopping = threading.Event()
 
 prepared_ids: dict[str, str] = {}
 
@@ -79,24 +83,39 @@ def run_gpu_process(stage_id: str, targets: list[dict], queue_ids: dict[str, str
 
     if exit_code != 0:
         print(stage_id + "のプロセスが止まりました(終了コード " + str(exit_code) + ")")
-        reset_interrupted_stages([(target["session_id"], stage_id, target["role"]) for target in targets])
+        keys = [(target["session_id"], stage_id, target["role"]) for target in targets]
+        crashed_keys.update(key for key in keys if check_stage(*key)[0] == "processing")
+        reset_interrupted_stages(keys)
     return exit_code
 
-
-def run_with_recovery(stage_id, targets, queue_ids, task):
-    code = run_gpu_process(stage_id, targets, queue_ids)
-    if stage_id not in ("actions", "labels") or code in (0, 130, -2, -1073741510, 3221225786):
-        return
+#未完了の処理を取得する
+def pending_targets(stage_id: str, targets: list[dict], queue_ids: dict[str, str], task) -> list[dict]:
     # 停止・再投入されたジョブや、すでに完了したセッションを再実行しない
     current = queued_ids()
     eligible = {t["session_id"] for t in targets
                 if current.get(t["session_id"]) == queue_ids[t["session_id"]]}
-    pending = [t for t in find_stage_targets(stage_id, eligible)
-               if t["status"] in ("waiting", "ready")
-               and not is_stage_current(t["session_id"], stage_id, t["role"], task.output_path(t))]
-    if pending:
-        print(stage_id + "を途中保存から一度だけ再開します", flush = True)
-        run_gpu_process(stage_id, pending, queue_ids)
+    return [t for t in find_stage_targets(stage_id, eligible)
+            if t["status"] in ("waiting", "ready")
+            and not is_stage_current(t["session_id"], stage_id, t["role"], task.output_path(t))]
+
+#中断された記録・再開
+def run_with_recovery(stage_id, targets, queue_ids, task):
+    crashed_keys.clear()
+    code = run_gpu_process(stage_id, targets, queue_ids)
+    if code in STOPPED_CODES or stopping.wait(POLL_SEC):
+        return
+    pending = pending_targets(stage_id, targets, queue_ids, task)
+    retry = [t for t in pending if stage_id in AI_STAGES or (t["session_id"], stage_id, t["role"]) not in crashed_keys]
+    if retry:
+        print(stage_id + "を一度だけ再開します", flush = True)
+        retry_code = run_gpu_process(stage_id, retry, queue_ids)
+        if retry_code != 0 and (retry_code in STOPPED_CODES or stopping.wait(POLL_SEC)):
+            return
+        code = retry_code or code
+        pending = pending_targets(stage_id, targets, queue_ids, task)
+    for target in pending:
+        finish_stage(target["session_id"], stage_id, target["role"], "error",
+                     "GPU処理が異常終了しました(終了コード " + str(code) + ")")
 
 #処理待ちセッションの実行
 def run_gpu_once(attempted: dict[tuple[str, str, str], str]) -> bool:
@@ -160,7 +179,7 @@ def main():
         return
 
     reset_interrupted_stages()
-    stop = threading.Event()
+    stop = stopping
     attempted: dict[tuple[str, str, str], str] = {}
     loops = {
         "heartbeat": lambda: heartbeat_loop(stop),

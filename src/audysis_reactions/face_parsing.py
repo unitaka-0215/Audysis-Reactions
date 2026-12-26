@@ -123,14 +123,22 @@ def crop_matrix(center: np.ndarray, side: float, size: int) -> np.ndarray:
     scale = size / side
     return np.array([[scale, 0, size / 2 - center[0] * scale], [0, scale, size / 2 - center[1] * scale]], dtype = np.float32)
 
+#顔画像の切り出し
+def crop_square(frame: np.ndarray, matrix: np.ndarray, size: int) -> np.ndarray:
+    return cv2.warpAffine(frame, matrix, (size, size), flags = cv2.INTER_LINEAR, borderValue = (0, 0, 0))
+
 def to_tensor(rgb: np.ndarray, device) -> torch.Tensor:
     image = (rgb.astype(np.float32) / 255 - IMAGENET_MEAN) / IMAGENET_STD
     return torch.from_numpy(image.transpose(2, 0, 1)).unsqueeze(0).to(device)
 
+#顔画像の切り出し
+def run_face_model(model: nn.Module, frame: np.ndarray, matrix: np.ndarray, size: int):
+    crop = crop_square(frame, matrix, size)
+    device = next(model.parameters()).device
+    return model(to_tensor(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB), device))
+
 #切り出した顔を部位に分ける
 @torch.no_grad()
 def parse_face(model: BiSeNet, frame: np.ndarray, matrix: np.ndarray) -> np.ndarray:
-    crop = cv2.warpAffine(frame, matrix, (PARSE_SIZE, PARSE_SIZE), flags = cv2.INTER_LINEAR, borderValue = (0, 0, 0))
-    device = next(model.parameters()).device
-    output = model(to_tensor(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB), device))
+    output = run_face_model(model, frame, matrix, PARSE_SIZE)
     return output[0].argmax(0).to(torch.uint8).cpu().numpy()

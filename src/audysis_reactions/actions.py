@@ -5,16 +5,14 @@ from pathlib import Path
 import cv2
 import numpy as np
 import pandas as pd
-import torch
 from PIL import Image
 from audysis_reactions import background, clips, motion
-from audysis_reactions.gpu_runner import generate_tokens, register_attention
-from audysis_reactions.output import ClipCheckpoint, write_output
-from audysis_reactions.session import find_session_video, session_dir, locked_db
-from audysis_reactions.video import BLENDSHAPE_COLUMNS
+from audysis_reactions.gpu_runner import generate_tokens, load_4bit_model, remaining_tokens
+from audysis_reactions.output import FPS, ClipCheckpoint, write_output
+from audysis_reactions.session import listener_output, locked_db
+from audysis_reactions.video import iter_frames, open_video, BLENDSHAPE_COLUMNS
 
 ACTIONS_DEVICE = "cuda"
-FPS = 30
 
 QWEN_DIR = "models/qwen3-vl-8b-instruct"
 MAX_NEW_TOKENS = None  #もとは1024
@@ -57,41 +55,22 @@ SOURCES = {
 
 
 def target_paths(target: dict) -> tuple[str, Path]:
-    video_name = find_session_video(target["session_id"], "listener")["original_name"]
-    return video_name, session_dir(target["session_name"]) / "listener" / "actions"
+    return listener_output(target, "actions")
 
 def output_path(target: dict) -> Path:
     _, output_dir = target_paths(target)
     return output_dir / "actions.json"
 
 def load_models() -> dict:
-    from transformers import AutoProcessor, BitsAndBytesConfig, Qwen3VLForConditionalGeneration
-    quantization = BitsAndBytesConfig(load_in_4bit = True, bnb_4bit_quant_type = "nf4",
-                                      bnb_4bit_compute_dtype = torch.bfloat16)
-    model = Qwen3VLForConditionalGeneration.from_pretrained(
-        QWEN_DIR, dtype = torch.bfloat16, quantization_config = quantization, device_map = ACTIONS_DEVICE,
-        use_kernels = False, attn_implementation = register_attention())
-    return {"model": model.eval(), "processor": AutoProcessor.from_pretrained(QWEN_DIR)}
-
-def unload_models(models: dict):
-    models.clear()
+    from transformers import AutoProcessor, Qwen3VLForConditionalGeneration
+    model = load_4bit_model(Qwen3VLForConditionalGeneration, QWEN_DIR, ACTIONS_DEVICE)
+    return {"model": model, "processor": AutoProcessor.from_pretrained(QWEN_DIR)}
 
 
 #動画の読み込み
 def read_frames(path: Path) -> list[np.ndarray]:
-    cap = cv2.VideoCapture(str(path))
-    if not cap.isOpened():
-        raise ValueError(path.name + "を開けませんでした")
-    frames = []
-    try:
-        while True:
-            ret, frame = cap.read()
-            if not ret:
-                break
-            frames.append(frame)
-    finally:
-        cap.release()
-    return frames
+    with open_video(path, path.name + "を開けませんでした") as cap:
+        return list(iter_frames(cap))
 
 def to_image(frame: np.ndarray) -> Image.Image:
     height, width = frame.shape[:2]
@@ -129,9 +108,7 @@ def ask_model(models: dict, messages: list[dict]) -> str:
     model, processor = models["model"], models["processor"]
     inputs = processor.apply_chat_template(messages, tokenize = True, add_generation_prompt = True,
                                            return_dict = True, return_tensors = "pt").to(model.device)
-    max_new_tokens = MAX_NEW_TOKENS
-    if max_new_tokens is None:
-        max_new_tokens = model.config.text_config.max_position_embeddings - inputs["input_ids"].shape[1]
+    max_new_tokens = MAX_NEW_TOKENS if MAX_NEW_TOKENS is not None else remaining_tokens(model, inputs)
     answer = generate_tokens(model, inputs, max_new_tokens, "actions")
     return processor.decode(answer[0], skip_special_tokens = True)
 

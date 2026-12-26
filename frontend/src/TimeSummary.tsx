@@ -24,7 +24,7 @@ export function CompletedCpuStages({ session }: { session: SessionState }) {
           <tr key={stage.stage_id + '/' + stage.role}>
             <td>{stage.label}</td>
             <td>{ROLE_LABELS[stage.role]}</td>
-            <td className="progress">{stage.actual_sec === null ? '—' : formatSeconds(stage.actual_sec)}</td>
+            <td className="progress">{duration(stage.actual_sec)}</td>
           </tr>
         ))}
       </tbody>

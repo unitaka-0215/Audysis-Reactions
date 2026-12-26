@@ -160,11 +160,11 @@ def init_db():
         for table, column, kind, default in ADDED_COLUMNS:
             if column not in db[table].columns_dict:
                 db[table].add_column(column, kind, not_null_default = default)
-        # 旧セッションは分類済みの場合のみON。途中保存の照合用IDは保持する。
+
         db.execute("""INSERT OR IGNORE INTO session_ai(session_id, enabled, checkpoint_id)
                       SELECT s.id, EXISTS(SELECT 1 FROM session_stages st WHERE st.session_id=s.id
                           AND st.stage_id='labels' AND st.status='done'), s.queue_id FROM sessions s""")
-        # キュー内のジョブは起動時の設定に従い、完了済みの履歴は変更しない。
+
         db.execute("""UPDATE session_ai SET enabled = ? WHERE session_id IN
                       (SELECT id FROM sessions WHERE queue_id IS NOT NULL)""",
                    [int(config.ENABLE_AI_LABELING)])
@@ -175,12 +175,32 @@ def init_db():
         for session in list(db["sessions"].rows_where("halt_reason is not null and status != 'hold'")):
             db["sessions"].update(session["id"], {"status": "hold"})
 
+#値が一致する行
+def find_row(db: Database, table: str, **values) -> dict | None:
+    where = " and ".join(column + " = ?" for column in values)
+    return next(db[table].rows_where(where, list(values.values())), None)
+
+#工程の定義
+def stage_definitions(db: Database) -> dict[str, dict]:
+    return {stage["id"]: stage for stage in db["stages"].rows}
+
+#工程の初期値
+def stage_row(session_id: str, stage: dict, role: str) -> dict:
+    return {
+        "session_id": session_id,
+        "stage_id": stage["id"],
+        "role": role,
+        "device": stage["device"],
+        "status": "waiting",
+        "version": stage["version"],
+    }
+
 #処理する装置を記録する
 def set_flow_devices(db: Database):
-    devices = {stage["id"]: stage["device"] for stage in db["stages"].rows}
+    definitions = stage_definitions(db)
     for flow in list(db["stage_flows"].rows):
-        before = devices[flow["from_stage_id"]]
-        after = devices[flow["to_stage_id"]]
+        before = definitions[flow["from_stage_id"]]["device"]
+        after = definitions[flow["to_stage_id"]]["device"]
         device = before if before == after else before + "→" + after
         db["stage_flows"].update((flow["from_stage_id"], flow["to_stage_id"]), {"device": device})
 
@@ -192,24 +212,16 @@ def add_missing_stages(db: Database):
             key = (video["session_id"], stage["id"], video["role"])
             if get_session_stage(db, *key) is not None:
                 continue
-            db["session_stages"].insert({
-                "session_id": video["session_id"],
-                "stage_id": stage["id"],
-                "role": video["role"],
-                "device": stage["device"],
-                "status": "waiting",
-                "version": stage["version"],
-            })
+            db["session_stages"].insert(stage_row(video["session_id"], stage, video["role"]))
             session_ids.add(video["session_id"])
     for session_id in session_ids:
-        refresh_ready_stages(db, session_id)
-        refresh_session(db, session_id)
+        refresh_progress(db, session_id)
 
 #音声処理をセッションに反映する
 def sync_stage_devices(db: Database):
-    devices = {stage["id"]: stage["device"] for stage in db["stages"].rows}
+    definitions = stage_definitions(db)
     for stage in list(db["session_stages"].rows):
-        device = devices[stage["stage_id"]]
+        device = definitions[stage["stage_id"]]["device"]
         if stage["device"] != device:
             db["session_stages"].update((stage["session_id"], stage["stage_id"], stage["role"]), {"device": device})
 
@@ -218,7 +230,7 @@ def session_videos(db: Database, session_id: str) -> list[dict]:
 
 #ハッシュ値が同じ動画
 def find_video(db: Database, file_hash: str) -> dict | None:
-    return next(db["videos"].rows_where("sha256 = ?", [file_hash]), None)
+    return find_row(db, "videos", sha256 = file_hash)
 
 #ファイルハッシュ値を計算する
 def calc_file_hash(path: Path) -> str:
@@ -361,6 +373,14 @@ def place_input(source: Path, input_path: Path, move: bool):
         else:
             shutil.copy2(source, temp_path)
 
+#動画の確認結果のJSON化
+def encode_checked(checked: dict) -> dict:
+    return {
+        "frame_interval": json.dumps(checked["frame_interval"]),
+        "warnings": json.dumps(checked["warnings"], ensure_ascii = False),
+        "estimates": json.dumps(checked["estimates"]),
+    }
+
 #セッションに動画を記録
 def add_video(db: Database, session_id: str, session_name: str, role: str, source: Path, file_hash: str, checked: dict, move: bool) -> str:
     place_input(source, session_dir(session_name) / role / "input" / source.name, move)
@@ -373,9 +393,7 @@ def add_video(db: Database, session_id: str, session_name: str, role: str, sourc
         "original_name": source.name,
         "sha256": file_hash,
         **checked,
-        "frame_interval": json.dumps(checked["frame_interval"]),
-        "warnings": json.dumps(checked["warnings"], ensure_ascii = False),
-        "estimates": json.dumps(checked["estimates"]),
+        **encode_checked(checked),
         "status": "waiting",
         "step": "待機中",
         "updated_at": now(),
@@ -392,12 +410,8 @@ def add_video_stages(db: Database, session_id: str, role: str, estimates: dict):
     for stage in db["stages"].rows_where("role in (?, 'each')", [role]):
         validated = stage["id"] == "validate"
         db["session_stages"].insert({
-            "session_id": session_id,
-            "stage_id": stage["id"],
-            "role": role,
-            "device": stage["device"],
+            **stage_row(session_id, stage, role),
             "status": "done" if validated else "waiting",
-            "version": stage["version"],
             "estimated_sec": estimates.get(stage["id"]),
             "started_at": time if validated else None,
             "finished_at": time if validated else None,
@@ -407,31 +421,30 @@ def add_video_stages(db: Database, session_id: str, role: str, estimates: dict):
 #セッションの工程を登録する
 def add_common_stages(db: Database, session_id: str):
     for stage in db["stages"].rows_where("role = 'common'"):
-        db["session_stages"].insert({
-            "session_id": session_id,
-            "stage_id": stage["id"],
-            "role": "common",
-            "device": stage["device"],
-            "status": "waiting",
-            "version": stage["version"],
-        }, ignore = True)
+        db["session_stages"].insert(stage_row(session_id, stage, "common"), ignore = True)
 
 #セッションの工程の進捗
 def get_session_stage(db: Database, session_id: str, stage_id: str, role: str) -> dict | None:
-    where = "session_id = ? and stage_id = ? and role = ?"
-    return next(db["session_stages"].rows_where(where, [session_id, stage_id, role]), None)
+    return find_row(db, "session_stages", session_id = session_id, stage_id = stage_id, role = role)
+
+def is_stage_done(db: Database, session_id: str, stage_id: str, role: str) -> bool:
+    stage = get_session_stage(db, session_id, stage_id, role)
+    return stage is not None and stage["status"] == "done"
+
+def is_ai_enabled(db: Database, session_id: str) -> bool:
+    return bool(db["session_ai"].get(session_id)["enabled"])
+
 
 #工程の開始条件の確認
 def can_start_stage(db: Database, session_id: str, stage_id: str, role: str) -> bool:
-    if stage_id in LABEL_DEPENDENT and not db["session_ai"].get(session_id)["enabled"]:
+    if stage_id in LABEL_DEPENDENT and not is_ai_enabled(db, session_id):
         return False
     for flow in db["stage_flows"].rows_where("to_stage_id = ?", [stage_id]):
         required_id = flow["from_stage_id"]
         required_role = flow["from_role"] or db["stages"].get(required_id)["role"]
         if flow["from_role"] and role != "common" and flow["from_role"] != role:
             continue
-        required = get_session_stage(db, session_id, required_id, required_role)
-        if required is None or required["status"] != "done":
+        if not is_stage_done(db, session_id, required_id, required_role):
             return False
     return True
 
@@ -441,6 +454,11 @@ def refresh_ready_stages(db: Database, session_id: str):
         if can_start_stage(db, session_id, stage["stage_id"], stage["role"]):
             key = (session_id, stage["stage_id"], stage["role"])
             db["session_stages"].update(key, {"status": "ready", "ready_at": now()})
+
+#工程とセッションの状態更新
+def refresh_progress(db: Database, session_id: str):
+    refresh_ready_stages(db, session_id)
+    refresh_session(db, session_id)
 
 #工程の状態を確認する
 def is_stage_current(session_id: str, stage_id: str, role: str, output_path: Path) -> bool:
@@ -453,7 +471,7 @@ def is_stage_current(session_id: str, stage_id: str, role: str, output_path: Pat
 #各工程を開始する
 def start_stage(session_id: str, stage_id: str, role: str) -> bool:
     with locked_db() as db:
-        if stage_id in AI_STAGES and not db["session_ai"].get(session_id)["enabled"]:
+        if stage_id in AI_STAGES and not is_ai_enabled(db, session_id):
             return False
         stage = get_session_stage(db, session_id, stage_id, role)
         if stage is None or stage["status"] == "processing":
@@ -477,13 +495,12 @@ def reset_stages(session_id: str, role: str, stage_ids: list[str]):
     with locked_db() as db:
         for stage_id in stage_ids:
             db["session_stages"].update((session_id, stage_id, role), {"status": "waiting", "ready_at": None})
+
         if "transcript" in stage_ids:
-            # 発話番号が変わるため、旧文字起こしに依存する工程を再利用しない。
             db.execute("""UPDATE session_stages SET status='waiting', ready_at=NULL
                           WHERE session_id=? AND role='common' AND stage_id IN ('labels','review','dataset')""",
                        [session_id])
-        refresh_ready_stages(db, session_id)
-        refresh_session(db, session_id)
+        refresh_progress(db, session_id)
 
     write_session_json(session_id)
 
@@ -491,7 +508,7 @@ def reset_stages(session_id: str, role: str, stage_ids: list[str]):
 def update_clip_progress(session_id: str, stage_id: str, role: str, done: int, total: int):
     with open_db() as db:
         db["session_stages"].update((session_id, stage_id, role), {"clips_done": done, "clips_total": total})
-        if stage_id in AI_STAGES and done < total and not db["session_ai"].get(session_id)["enabled"]:
+        if stage_id in AI_STAGES and done < total and not is_ai_enabled(db, session_id):
             raise LabelingPaused()
 
 #工程を終える
@@ -506,8 +523,7 @@ def finish_stage(session_id: str, stage_id: str, role: str, status: str, error: 
         db["session_stages"].update(key, {
             "status": status, "finished_at": finished_at, "actual_sec": actual_sec, "error": error,
         })
-        refresh_ready_stages(db, session_id)
-        refresh_session(db, session_id)
+        refresh_progress(db, session_id)
 
     write_session_json(session_id)
 
@@ -518,7 +534,7 @@ def run_stage(session_id: str, stage_id: str, role: str, task, output_path: Path
     if not start_stage(session_id, stage_id, role):
         if stage_id in AI_STAGES:
             with open_db() as db:
-                if not db["session_ai"].get(session_id)["enabled"]:
+                if not is_ai_enabled(db, session_id):
                     return False
         raise RuntimeError(stage_id + "の工程を開始できません")
     try:
@@ -546,16 +562,6 @@ def find_stage_targets(stage_id: str, session_ids) -> list[dict]:
                     stage["checkpoint_id"] = db["session_ai"].get(stage["session_id"])["checkpoint_id"]
                 targets.append(stage)
         return targets
-
-#開始条件を満たした工程を探す
-def find_ready_stages() -> list[dict]:
-    with open_db() as db:
-        ready = []
-        for stage in db["session_stages"].rows_where("status in ('waiting', 'ready')"):
-            if can_start_stage(db, stage["session_id"], stage["stage_id"], stage["role"]):
-                stage["session_name"] = db["sessions"].get(stage["session_id"])["name"]
-                ready.append(stage)
-        return ready
 
 #工程状態の確認
 def check_stage(session_id: str, stage_id: str, role: str) -> tuple[str | None, bool]:
@@ -585,8 +591,7 @@ def reset_interrupted_stages(keys: list[tuple[str, str, str]] | None = None):
                 db["videos"].update(video["id"], {"status": "waiting", "step": "待機中", "updated_at": now()})
                 session_ids.add(video["session_id"])
         for session_id in session_ids:
-            refresh_ready_stages(db, session_id)
-            refresh_session(db, session_id)
+            refresh_progress(db, session_id)
 
     for session_id in session_ids:
         write_session_json(session_id)
@@ -621,17 +626,21 @@ def record_check(session_id: str, step: str, items: list[dict], phase: int | Non
         refresh_session(db, session_id)
 
     write_session_json(session_id)
-
-#操作する保留セッション
-def get_idle_session(db: Database, session_id: str) -> dict:
-    session = next(db["sessions"].rows_where("id = ?", [session_id]), None)
+    
+def get_session(db: Database, session_id: str) -> dict:
+    session = find_row(db, "sessions", id = session_id)
     if session is None:
         raise ValueError("セッションが見つかりません")
+    return session
+
+
+#保留セッションの操作・状態変更
+def get_idle_session(db: Database, session_id: str) -> dict:
+    session = get_session(db, session_id)
     if session["queue_id"] is not None:
         raise ValueError("処理待ち・処理中のセッションは操作できません")
     return session
 
-#保留の状態を変更する
 def release_hold(session_id: str) -> int:
     with locked_db() as db:
         session = get_idle_session(db, session_id)
@@ -684,50 +693,50 @@ def list_queued_sessions() -> list[dict]:
                 for video in session_videos(db, session["id"])
             }
             sessions.append({"id": session["id"], "name": session["name"], "queue_id": session["queue_id"],
-                             "ai_enabled": bool(db["session_ai"].get(session["id"])["enabled"]),
+                             "ai_enabled": is_ai_enabled(db, session["id"]),
                              "cpu_done_id": session["cpu_done_id"], "phase": session["phase"],
                              "halt_reason": session["halt_reason"], "videos": videos})
         return sessions
 
+def is_queued(db: Database, session_id: str, queue_id: str) -> bool:
+    return db["sessions"].count_where("id = ? AND queue_id = ?", [session_id, queue_id]) > 0
+
+
+#処理待ちの状態から外す処理
+def leave_queue(db: Database, session_id: str):
+    db["sessions"].update(session_id, {"queue_id": None, "cpu_done_id": None, "updated_at": now()})
+
 def check_queue_active(session_id: str, queue_id: str):
     with open_db() as db:
-        if not db["sessions"].count_where("id = ? AND queue_id = ?", [session_id, queue_id]):
+        if not is_queued(db, session_id, queue_id):
             raise CancelledError("処理待ちから外れました")
 
 
 def finish_cpu_queue(session_id: str, queue_id: str):
     with locked_db() as db:
-        session = next(db["sessions"].rows_where("id = ?", [session_id]), None)
-        if session is not None and session["queue_id"] == queue_id:
+        if is_queued(db, session_id, queue_id):
             db["sessions"].update(session_id, {"cpu_done_id": queue_id})
 
 def finish_queue(session_id: str, queue_id: str, checked_ai: bool | None = None):
     with locked_db() as db:
-        session = next(db["sessions"].rows_where("id = ?", [session_id]), None)
-        if session is not None and session["queue_id"] == queue_id:
-            if checked_ai is not None and checked_ai != bool(db["session_ai"].get(session_id)["enabled"]):
+        if is_queued(db, session_id, queue_id):
+            if checked_ai is not None and checked_ai != is_ai_enabled(db, session_id):
                 # 検査と同時に設定が変わった場合、古い結果でキューを閉じない。
                 db["sessions"].update(session_id, {"phase": 1, "halt_reason": None})
                 refresh_session(db, session_id)
                 return
-            db["sessions"].update(session_id, {"queue_id": None, "cpu_done_id": None, "updated_at": now()})
+            leave_queue(db, session_id)
 
-#すべてのセッションを処理待ちから外す
 def stop_all_queues():
     with locked_db() as db:
         for session in list(db["sessions"].rows_where("queue_id is not null")):
-            db["sessions"].update(session["id"], {"queue_id": None, "cpu_done_id": None, "updated_at": now()})
+            leave_queue(db, session["id"])
 
 def has_processing() -> bool:
     with open_db() as db:
         return (db["session_stages"].count_where("status = 'processing'") > 0
                 or db["videos"].count_where("status = 'processing'") > 0)
 
-def has_active_sessions() -> bool:
-    with open_db() as db:
-        return (db["sessions"].count_where("queue_id is not null") > 0
-                or db["session_stages"].count_where("status = 'processing'") > 0
-                or db["videos"].count_where("status = 'processing'") > 0)
 
 #最後の記録が新しいか
 def is_fresh(heartbeat_at: str) -> bool:
@@ -737,7 +746,7 @@ def is_fresh(heartbeat_at: str) -> bool:
 #ジョブ管理プロセスを登録する
 def claim_worker(pid: int) -> bool:
     with locked_db() as db:
-        worker = next(db["workers"].rows_where("id = ?", [WORKER_ID]), None)
+        worker = find_row(db, "workers", id = WORKER_ID)
         if worker is not None and worker["pid"] != pid and is_fresh(worker["heartbeat_at"]):
             return False
         db["workers"].upsert({"id": WORKER_ID, "pid": pid, "heartbeat_at": now()}, pk = "id")
@@ -745,7 +754,7 @@ def claim_worker(pid: int) -> bool:
 
 def beat_worker(pid: int):
     with open_db() as db:
-        worker = next(db["workers"].rows_where("id = ?", [WORKER_ID]), None)
+        worker = find_row(db, "workers", id = WORKER_ID)
         if worker is not None and worker["pid"] == pid:
             db["workers"].update(WORKER_ID, {"heartbeat_at": now()})
 
@@ -756,13 +765,18 @@ def release_worker(pid: int):
 
 def worker_alive() -> bool:
     with open_db() as db:
-        worker = next(db["workers"].rows_where("id = ?", [WORKER_ID]), None)
+        worker = find_row(db, "workers", id = WORKER_ID)
         return worker is not None and is_fresh(worker["heartbeat_at"])
 
 #セッション内の、区分の動画
 def find_session_video(session_id: str, role: str) -> dict:
     with open_db() as db:
         return next(db["videos"].rows_where("session_id = ? AND role = ?", [session_id, role]))
+
+#聞き手の動画名と出力先
+def listener_output(target: dict, folder: str = "") -> tuple[str, Path]:
+    video_name = find_session_video(target["session_id"], "listener")["original_name"]
+    return video_name, session_dir(target["session_name"]) / "listener" / folder
 
 #動画の処理状態
 def get_video(video_id: str) -> dict:
@@ -840,12 +854,8 @@ def register_session(sources: dict[str, Path], move: bool) -> dict:
                 if not input_path.exists():
                     place_input(path, input_path, move)
                 if row["status"] != "done" and get_session_stage(db, session_id, "validate", role) is None:
-                    rechecked = validate_video(session_dir(session_name) / role / "input" / row["original_name"], role)
-                    db["videos"].update(row["id"], {
-                        "frame_interval": json.dumps(rechecked["frame_interval"]),
-                        "warnings": json.dumps(rechecked["warnings"], ensure_ascii = False),
-                        "estimates": json.dumps(rechecked["estimates"]),
-                    })
+                    rechecked = validate_video(input_path, role)
+                    db["videos"].update(row["id"], encode_checked(rechecked))
                     add_video_stages(db, session_id, role, rechecked["estimates"])
                     row = db["videos"].get(row["id"])
                 videos[role] = {"id": row["id"], "original_name": row["original_name"], "status": row["status"],
@@ -856,8 +866,7 @@ def register_session(sources: dict[str, Path], move: bool) -> dict:
                 videos[role] = {"id": video_id, "original_name": path.name, "status": "waiting",
                                 "warnings": checked[role]["warnings"]}
 
-        refresh_ready_stages(db, session_id)
-        refresh_session(db, session_id)
+        refresh_progress(db, session_id)
 
     write_session_json(session_id)
     return {"id": session_id, "name": session_name, "videos": videos}
@@ -866,7 +875,7 @@ def register_session(sources: dict[str, Path], move: bool) -> dict:
 def refresh_session(db: Database, session_id: str):
     videos = session_videos(db, session_id)
     stages = list(db["session_stages"].rows_where("session_id = ?", [session_id]))
-    if not db["session_ai"].get(session_id)["enabled"]:
+    if not is_ai_enabled(db, session_id):
         stages = [s for s in stages if s["stage_id"] not in LABEL_DEPENDENT or s["status"] == "processing"]
     statuses = {video["status"] for video in videos} | {stage["status"] for stage in stages}
     if "ready" in statuses:
@@ -905,8 +914,8 @@ def record_settings(session_id: str, settings: dict):
 
 #セッション工程の一覧
 def session_stage_list(db: Database, session_id: str) -> list[dict]:
-    enabled = db["session_ai"].get(session_id)["enabled"]
-    definitions = {stage["id"]: stage for stage in db["stages"].rows}
+    enabled = is_ai_enabled(db, session_id)
+    definitions = stage_definitions(db)
     stages = []
     for stage in db["session_stages"].rows_where("session_id = ?", [session_id]):
         stage.pop("session_id")
@@ -921,7 +930,7 @@ def session_stage_list(db: Database, session_id: str) -> list[dict]:
 
 #動画内人物と参加者
 def video_person(db: Database, video_id: str) -> dict:
-    person = next(db["persons"].rows_where("video_id = ?", [video_id]), None)
+    person = find_row(db, "persons", video_id = video_id)
     participant_id = person["participant_id"] if person else None
     participant = db["participants"].get(participant_id) if participant_id else None
     return {
@@ -955,12 +964,12 @@ def create_participant(name: str, note: str | None = None) -> dict:
 
 def assign_participant(session_id: str, role: str, participant_id: str | None, submission_no: int | None):
     with locked_db() as db:
-        video = next(db["videos"].rows_where("session_id = ? and role = ?", [session_id, role]), None)
+        video = find_row(db, "videos", session_id = session_id, role = role)
         if video is None:
             raise ValueError("動画が見つかりません")
         if participant_id is not None and db["participants"].count_where("id = ?", [participant_id]) == 0:
             raise ValueError("参加者が見つかりません")
-        person = next(db["persons"].rows_where("video_id = ?", [video["id"]]), None)
+        person = find_row(db, "persons", video_id = video["id"])
         values = {"participant_id": participant_id, "submission_no": submission_no}
         if person is None:
             db["persons"].insert({"id": uuid.uuid4().hex, "video_id": video["id"], **values})
@@ -984,10 +993,7 @@ def video_timing(session: dict, videos: list[dict]) -> dict:
 def update_video_timing(session_id: str, speaker_ms: int, listener_ms: int,
                         remove: bool = False, playback: bool = False) -> dict:
     with locked_db() as db:
-        row = next(db["sessions"].rows_where("id = ?", [session_id]), None)
-        if row is None:
-            raise ValueError("セッションが見つかりません")
-        timing = video_timing(row, session_videos(db, session_id))
+        timing = video_timing(get_session(db, session_id), session_videos(db, session_id))
         durations = timing["duration_ms"]
         if set(durations) != {"speaker", "listener"}:
             raise ValueError("話し手と聞き手の両方の動画が必要です")
@@ -1025,7 +1031,7 @@ def update_video_timing(session_id: str, speaker_ms: int, listener_ms: int,
 #セッションの処理状態
 def get_session_status(session_id: str) -> dict | None:
     with open_db() as db:
-        session = next(db["sessions"].rows_where("id = ?", [session_id]), None)
+        session = find_row(db, "sessions", id = session_id)
         if session is None:
             return None
         videos = [
@@ -1038,7 +1044,7 @@ def get_session_status(session_id: str) -> dict | None:
         ]
         queue_id = session["queue_id"]
         return {"id": session_id, "name": session["name"], "status": session["status"],
-                "ai_enabled": bool(db["session_ai"].get(session_id)["enabled"]),
+                "ai_enabled": is_ai_enabled(db, session_id),
                 "running": queue_id is not None,
                 "cpu_running": queue_id is not None and session["cpu_done_id"] != queue_id,
                 "phase": session["phase"], "halt_reason": session["halt_reason"],
@@ -1050,31 +1056,24 @@ def get_session_status(session_id: str) -> dict | None:
 
 #変換が完了した30fps動画
 def review_videos(session_id: str | None = None) -> list[tuple[str, str, str, Path]]:
-    sql = """
-        SELECT s.id, s.name, v.role, v.original_name
-        FROM sessions s JOIN videos v ON v.session_id = s.id
-        JOIN session_stages st ON st.session_id = s.id AND st.role = v.role
-        WHERE st.stage_id = v.role || '_video' AND st.status = 'done'
-    """
+    where = "stage_id = role || '_video'"
     params = []
     if session_id is not None:
-        sql += " AND s.id = ?"
+        where += " and session_id = ?"
         params.append(session_id)
     videos = []
     with open_db() as db:
-        for row in db.query(sql + " ORDER BY s.created_at DESC", params):
+        for row in db["finished_videos"].rows_where(where, params, order_by = "created_at desc"):
             role = row["role"]
-            folder = session_dir(row["name"]) / role / OUTPUT_FOLDERS[role]
+            folder = session_dir(row["session_name"]) / role / OUTPUT_FOLDERS[role]
             path = fps_output_path(row["original_name"], folder)
             if path.is_file():
-                videos.append((row["id"], row["name"], role, path))
+                videos.append((row["session_id"], row["session_name"], role, path))
     return videos
 
 def update_review_exclusions(session_id: str, start_ms: int, end_ms: int, remove: bool = False) -> list[dict]:
     with locked_db() as db:
-        session = next(db["sessions"].rows_where("id = ?", [session_id]), None)
-        if session is None:
-            raise ValueError("セッションが見つかりません")
+        session = get_session(db, session_id)
         intervals = json.loads(session["review_exclusions"] or "[]")
         interval = {"start_ms": start_ms, "end_ms": end_ms}
         if remove:
@@ -1090,17 +1089,11 @@ def update_review_exclusions(session_id: str, start_ms: int, end_ms: int, remove
     return intervals
 
 def review_transcript(session_id: str) -> list[dict] | None:
-    sql = """
-        SELECT s.name, v.original_name
-        FROM sessions s JOIN videos v ON v.session_id = s.id
-        JOIN session_stages st ON st.session_id = s.id AND st.role = v.role
-        WHERE s.id = ? AND v.role = 'speaker' AND st.stage_id = 'transcript' AND st.status = 'done'
-    """
     with open_db() as db:
-        video = next(db.query(sql, [session_id]), None)
+        video = find_row(db, "finished_videos", session_id = session_id, role = "speaker", stage_id = "transcript")
     if video is None:
         return None
-    folder = session_dir(video["name"]) / "speaker" / "transcript"
+    folder = session_dir(video["session_name"]) / "speaker" / "transcript"
     path = transcript_output_path(video["original_name"], folder)
     try:
         with path.open(encoding="utf-8-sig", newline="") as file:
@@ -1139,7 +1132,7 @@ def reset_all():
 def write_session_json(session_id: str):
     with open_db() as db:
         session = db["sessions"].get(session_id)
-        ai_enabled = bool(db["session_ai"].get(session_id)["enabled"])
+        ai_enabled = is_ai_enabled(db, session_id)
         videos = session_videos(db, session_id)
         persons = {video["id"]: list(db["persons"].rows_where("video_id = ?", [video["id"]])) for video in videos}
         stages = session_stage_list(db, session_id)

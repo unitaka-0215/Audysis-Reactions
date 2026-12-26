@@ -1,12 +1,11 @@
 import math
-import cv2
 import numpy as np
 import torch
 from huggingface_hub import hf_hub_download
 from safetensors.torch import load_file
 from torch import nn
 from torchvision.models import resnet50
-from audysis_reactions.face_parsing import crop_matrix, to_tensor
+from audysis_reactions.face_parsing import crop_matrix, run_face_model
 from audysis_reactions.face_parts import RunningMedian, is_frontal
 
 #L2CS-Netの設定
@@ -68,9 +67,7 @@ def bins_to_degrees(logits: torch.Tensor) -> float:
 @torch.no_grad()
 def estimate_gaze(model: L2CS, frame: np.ndarray, center: np.ndarray, size: float) -> tuple[float, float]:
     matrix = crop_matrix(center, size * L2CS_FACE_SCALE, L2CS_SIZE)
-    crop = cv2.warpAffine(frame, matrix, (L2CS_SIZE, L2CS_SIZE), flags = cv2.INTER_LINEAR, borderValue = (0, 0, 0))
-    device = next(model.parameters()).device
-    yaw_logits, pitch_logits = model(to_tensor(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB), device))
+    yaw_logits, pitch_logits = run_face_model(model, frame, matrix, L2CS_SIZE)
     return L2CS_YAW_SIGN * bins_to_degrees(yaw_logits), L2CS_PITCH_SIGN * bins_to_degrees(pitch_logits)
 
 def eyes_label(sides: list[str]) -> str:

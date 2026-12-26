@@ -7,18 +7,22 @@ import threading
 import time
 import traceback
 from audysis_reactions.gpu_tasks import GPU_TASKS
-from audysis_reactions.session import run_stage, update_clip_progress
+from audysis_reactions.session import run_stage, update_clip_progress, AI_STAGES
 
 SYNCHRONIZE = 0x00100000
 INFINITE = 0xFFFFFFFF
 
 GPU_MEMORY_FRACTION = 0.85
 
+#読み込み済みのデータを返す
+def loaded_torch():
+    torch = sys.modules.get("torch")
+    return torch if torch is not None and torch.cuda.is_available() else None
+
 #メモリ解放
 def release_gpu_memory():
     gc.collect()
-    torch = sys.modules.get("torch")
-    if torch is not None and torch.cuda.is_available():
+    if torch := loaded_torch():
         torch.cuda.empty_cache()
 
 ATTENTION_NAME = "sdpa_repeat_kv"
@@ -59,10 +63,24 @@ def register_attention() -> str:
     AttentionMaskInterface.register(ATTENTION_NAME, sdpa_mask)
     return ATTENTION_NAME
 
+#4bitモデルの読み込み
+def load_4bit_model(model_class, path: str, device: str):
+    import torch
+    from transformers import BitsAndBytesConfig
+    quantization = BitsAndBytesConfig(load_in_4bit = True, bnb_4bit_quant_type = "nf4",
+                                      bnb_4bit_compute_dtype = torch.bfloat16)
+    model = model_class.from_pretrained(
+        path, dtype = torch.bfloat16, quantization_config = quantization, device_map = device,
+        use_kernels = False, attn_implementation = register_attention())
+    return model.eval()
+
+#残トークン数
+def remaining_tokens(model, inputs) -> int:
+    return model.config.text_config.max_position_embeddings - inputs["input_ids"].shape[1]
+
 #共有メモリの制限
 def limit_gpu_memory():
-    torch = sys.modules.get("torch")
-    if torch is not None and torch.cuda.is_available():
+    if torch := loaded_torch():
         torch.cuda.set_per_process_memory_fraction(GPU_MEMORY_FRACTION)
 
 
@@ -80,8 +98,7 @@ def run_gpu_stage(stage_id: str, targets: list[dict]):
             key = (target["session_id"], stage_id, target["role"])
             def progress(done: int, total: int, key = key):
                 update_clip_progress(*key, done, total)
-                torch = sys.modules.get("torch")
-                if stage_id not in ("actions", "labels") and done > 0 and torch is not None and torch.cuda.is_available():
+                if stage_id not in AI_STAGES and done > 0 and (torch := loaded_torch()):
                     torch.cuda.empty_cache()
             def work(target = target, progress = progress):
                 nonlocal model
@@ -94,7 +111,7 @@ def run_gpu_stage(stage_id: str, targets: list[dict]):
                 traceback.print_exc()
     finally:
         if model is not None:
-            task.unload(model)
+            model.clear()
         model = None
         release_gpu_memory()
 

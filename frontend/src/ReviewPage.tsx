@@ -1,5 +1,6 @@
 import { ReviewExclusions } from './ReviewSummary'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { fetchJson, jsonRequest, loadJson } from './api'
 import { ROLE_LABELS, type Role, type VideoTiming } from './sessionState'
 import { mergeSpeechSegments, speechAt, syncVideos, type PlaybackState, type Segment } from './reviewPlayback'
 
@@ -15,23 +16,14 @@ function ReviewTranscript({ sessionId, time }: { sessionId: string, time: number
   const [segments, setSegments] = useState<Segment[]>([])
   const [message, setMessage] = useState('書き起こしを読み込み中…')
 
-  useEffect(() => {
-    const controller = new AbortController()
-    async function load() {
-      try {
-        const response = await fetch(`/api/review/sessions/${sessionId}/transcript`, { signal: controller.signal })
-        if (!response.ok) throw new Error()
-        const body: { segments: Segment[] | null } = await response.json()
-        if (controller.signal.aborted) return
-        setSegments(mergeSpeechSegments(body.segments ?? []))
-        setMessage(body.segments === null ? '書き起こしがありません' : '')
-      } catch {
-        if (!controller.signal.aborted) setMessage('書き起こしを取得できませんでした')
-      }
-    }
-    load()
-    return () => controller.abort()
-  }, [sessionId])
+  useEffect(() => loadJson<{ segments: Segment[] | null }>(
+    `/api/review/sessions/${sessionId}/transcript`,
+    (body) => {
+      setSegments(mergeSpeechSegments(body.segments ?? []))
+      setMessage(body.segments === null ? '書き起こしがありません' : '')
+    },
+    () => setMessage('書き起こしを取得できませんでした'),
+  ), [sessionId])
 
   const text = speechAt(segments, time)
   return (
@@ -62,14 +54,10 @@ function ReviewVideos({ session }: { session: ReviewSession }) {
     let pending = Promise.resolve()
     const controller = syncVideos(speaker.current, listener.current, setState, (speaker_ms, listener_ms) => {
       pending = pending.then(async () => {
-        const response = await fetch(`/api/review/sessions/${session.id}/timing`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ speaker_ms, listener_ms, playback: true }),
+        const timing = await fetchJson<VideoTiming>(`/api/review/sessions/${session.id}/timing`, {
+          ...jsonRequest('POST', { speaker_ms, listener_ms, playback: true }),
           keepalive: true,
         })
-        if (!response.ok) throw new Error()
-        const timing: VideoTiming = await response.json()
         setExtremes(timing.playback_extremes)
       }).catch(() => setDriftError(true))
     })
@@ -144,22 +132,14 @@ export default function ReviewPage() {
   const [selectedId, setSelectedId] = useState('')
   const [message, setMessage] = useState('読み込み中…')
 
-  useEffect(() => {
-    const controller = new AbortController()
-    async function load() {
-      try {
-        const response = await fetch('/api/review/sessions', { signal: controller.signal })
-        if (!response.ok) throw new Error()
-        const body: { sessions: ReviewSession[] } = await response.json()
-        setSessions(body.sessions)
-        setMessage(body.sessions.length ? '' : '確認できる動画はまだありません')
-      } catch {
-        if (!controller.signal.aborted) setMessage('セッション一覧を取得できませんでした')
-      }
-    }
-    load()
-    return () => controller.abort()
-  }, [])
+  useEffect(() => loadJson<{ sessions: ReviewSession[] }>(
+    '/api/review/sessions',
+    (body) => {
+      setSessions(body.sessions)
+      setMessage(body.sessions.length ? '' : '確認できる動画はまだありません')
+    },
+    () => setMessage('セッション一覧を取得できませんでした'),
+  ), [])
 
   const selected = sessions.find(session => session.id === selectedId)
   return (

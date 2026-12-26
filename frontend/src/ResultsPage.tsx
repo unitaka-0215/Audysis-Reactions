@@ -1,12 +1,14 @@
 import { useEffect, useState } from 'react'
+import { fetchJson } from './api'
 import CheckTable from './CheckTable'
 import { ReviewSummary } from './ReviewSummary'
-import PhaseBadge from './PhaseBadge'
 import QualityNotes from './QualityNotes'
+import { LoadStatus, SessionGroup, SessionTitle } from './SessionParts'
 import { TimeStatistics } from './TimeSummary'
 import ParticipantPicker, { PARTICIPANT_LIST_ID, participantLabel } from './ParticipantPicker'
-import { ROLE_LABELS, WORKER_STOPPED_MESSAGE } from './sessionState'
-import type { Participant, SessionState, SessionsResponse } from './sessionState'
+import { ROLE_LABELS } from './sessionState'
+import type { Participant, SessionState } from './sessionState'
+import { useSessions } from './useSessions'
 
 const POLL_MS = 2000
 
@@ -19,20 +21,14 @@ type ResultProps = {
 function SessionResult({ session, participants, onParticipantsChanged }: ResultProps) {
   return (
     <div className="session">
-      <h3>
-        {session.name}
-        <PhaseBadge session={session} />
-      </h3>
+      <SessionTitle session={session} />
       {!session.ai_enabled && <p className="note">動作観察・発話との対応付けはOFFです。設定を変更して再投入すると追加実行できます。</p>}
       {session.halt_reason && <p className="status error">{session.halt_reason}</p>}
       <ul className="video-names">
         {session.videos.map((video) => (
           <li key={video.role}>
             {ROLE_LABELS[video.role]}: <span className="file-name">{video.original_name}</span>
-            {video.warnings.map((warning) => (
-              <span key={warning} className="detail warning">⚠ {warning}</span>
-            ))}
-            <QualityNotes session={session} role={video.role} />
+            <QualityNotes session={session} video={video} />
             <ParticipantPicker
               sessionId={session.id}
               video={video}
@@ -84,17 +80,13 @@ function DatasetExport({ sessions }: { sessions: SessionState[] }) {
 
 //処理全体の確認画面
 function ResultsPage() {
-  const [sessions, setSessions] = useState<SessionState[]>([])
-  const [workerAlive, setWorkerAlive] = useState(true)
-  const [message, setMessage] = useState('')
+  const { sessions, workerAlive, message, setMessage } = useSessions({ pollMs: POLL_MS })
   const [participants, setParticipants] = useState<Participant[]>([])
 
   //参加者の一覧情報を読み込む
   async function loadParticipants() {
     try {
-      const response = await fetch('/api/participants')
-      if (!response.ok) throw new Error(`HTTP ${response.status}`)
-      const body: { participants: Participant[] } = await response.json()
+      const body = await fetchJson<{ participants: Participant[] }>('/api/participants')
       setParticipants(body.participants)
     } catch {
       setMessage('参加者一覧を取得できませんでした')
@@ -105,49 +97,21 @@ function ResultsPage() {
     loadParticipants()
   }, [])
 
-  useEffect(() => {
-    async function load() {
-      try {
-        const response = await fetch('/api/sessions/all')
-        if (!response.ok) throw new Error(`HTTP ${response.status}`)
-        const body: SessionsResponse = await response.json()
-        setSessions(body.sessions)
-        setWorkerAlive(body.worker_alive)
-        setMessage('')
-      } catch {
-        setMessage('処理状態を取得できませんでした')
-      }
-    }
-
-    load()
-    const timer = setInterval(load, POLL_MS)
-    return () => clearInterval(timer)
-  }, [])
-
   const halted = sessions.filter((session) => session.halt_reason)
   const finished = sessions.filter((session) => !session.halt_reason && session.phase >= 2)
+  const renderSession = (session: SessionState) => (
+    <SessionResult key={session.id} session={session} participants={participants} onParticipantsChanged={loadParticipants} />
+  )
 
   return (
     <section id="results">
       <h2>処理結果全体の確認</h2>
       <div className="session-progress">
-        {message && <p className="status error">{message}</p>}
-        {!workerAlive && <p className="status warning">{WORKER_STOPPED_MESSAGE}</p>}
+        <LoadStatus message={message} workerAlive={workerAlive} />
         <TimeStatistics sessions={[...halted, ...finished]} />
         <DatasetExport sessions={sessions} />
-
-        <h3 className="group-title">問題があり停止したセッション({halted.length})</h3>
-        {halted.length === 0 && <p className="note">ありません</p>}
-        {halted.map((session) => (
-          <SessionResult key={session.id} session={session} participants={participants} onParticipantsChanged={loadParticipants} />
-        ))}
-
-        <h3 className="group-title">GPU処理まで終えたセッション({finished.length})</h3>
-        {finished.length === 0 && <p className="note">ありません</p>}
-        {finished.map((session) => (
-          <SessionResult key={session.id} session={session} participants={participants} onParticipantsChanged={loadParticipants} />
-        ))}
-
+        <SessionGroup title="問題があり停止したセッション" sessions={halted} render={renderSession} />
+        <SessionGroup title="GPU処理まで終えたセッション" sessions={finished} render={renderSession} />
         <ReviewSummary sessions={sessions} />
       </div>
       <datalist id={PARTICIPANT_LIST_ID}>

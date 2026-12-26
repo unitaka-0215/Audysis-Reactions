@@ -7,7 +7,7 @@ from pathlib import Path
 import pandas as pd
 import torch
 from audysis_reactions import actions
-from audysis_reactions.gpu_runner import generate_tokens, register_attention
+from audysis_reactions.gpu_runner import generate_tokens, load_4bit_model, remaining_tokens
 from audysis_reactions.output import ClipCheckpoint, write_output
 from audysis_reactions.pipeline import text_path
 from audysis_reactions.session import find_session_video, session_dir
@@ -67,16 +67,9 @@ def output_path(target: dict) -> Path:
     return session_dir(target["session_name"]) / "common" / "labels" / "labels.csv"
 
 def load_models() -> dict:
-    from transformers import AutoModelForImageTextToText, AutoTokenizer, BitsAndBytesConfig
-    quantization = BitsAndBytesConfig(load_in_4bit = True, bnb_4bit_quant_type = "nf4",
-                                      bnb_4bit_compute_dtype = torch.bfloat16)
-    model = AutoModelForImageTextToText.from_pretrained(
-        QWEN_DIR, dtype = torch.bfloat16, quantization_config = quantization, device_map = LABELS_DEVICE,
-        use_kernels = False, attn_implementation = register_attention())
-    return {"model": model.eval(), "tokenizer": AutoTokenizer.from_pretrained(QWEN_DIR)}
-
-def unload_models(models: dict):
-    models.clear()
+    from transformers import AutoModelForImageTextToText, AutoTokenizer
+    model = load_4bit_model(AutoModelForImageTextToText, QWEN_DIR, LABELS_DEVICE)
+    return {"model": model, "tokenizer": AutoTokenizer.from_pretrained(QWEN_DIR)}
 
 
 #定義書の読み込みと確認
@@ -164,9 +157,7 @@ def ask_models(models: dict, prompts: list[str]) -> list[str]:
     stop_ids = list(eos) if isinstance(eos, (list, tuple)) else ([] if eos is None else [eos])
     if tokenizer.eos_token_id is not None and tokenizer.eos_token_id not in stop_ids:
         stop_ids.append(tokenizer.eos_token_id)
-    max_new_tokens = MAX_NEW_TOKENS
-    if max_new_tokens is None:
-        max_new_tokens = model.config.text_config.max_position_embeddings - inputs["input_ids"].shape[1]
+    max_new_tokens = MAX_NEW_TOKENS if MAX_NEW_TOKENS is not None else remaining_tokens(model, inputs)
     if max_new_tokens < 1:
         raise ValueError("分類の入力がモデルの最大コンテキスト長に達しています")
     answer = generate_tokens(model, inputs, max_new_tokens, "labels",
@@ -202,6 +193,9 @@ def responded(utts: list[dict], start_ms: int | None, label: dict) -> list[dict]
 
 def base_row(clip: dict, group: str, definitions: dict) -> dict:
     return {"clip_id": clip["clip_id"], "group": group, "definitions_version": definitions["version"]}
+
+def error_row(clip: dict, group: str, definitions: dict, message: str) -> dict:
+    return {**base_row(clip, group, definitions), "kind": "error", "error": message}
 
 def answer_rows(answer: dict, clip: dict, group: str, definitions: dict, obs: list[dict], utts: list[dict]) -> list[dict]:
     labels = {label["id"]: label for label in definitions["labels"]}
@@ -270,8 +264,7 @@ def label_group(models, definitions, results, transcript):
     pending = []
     for i, (clip, group) in enumerate(results):
         if "error" in clip:
-            rows[i] = [{**base_row(clip, group, definitions), "kind": "error",
-                        "error": "観察結果がありません: " + clip["error"]}]
+            rows[i] = [error_row(clip, group, definitions, "観察結果がありません: " + clip["error"])]
             continue
         obs = observations(clip)
         if obs:
@@ -302,7 +295,7 @@ def label_group(models, definitions, results, transcript):
             rows[i] = answer_rows(answer, clip, group, definitions, obs, utts)
         except Exception as error:
             traceback.print_exc()
-            rows[i] = [{**base_row(clip, group, definitions), "kind": "error", "error": str(error)}]
+            rows[i] = [error_row(clip, group, definitions, str(error))]
     return rows
 
 

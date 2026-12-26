@@ -2,11 +2,9 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from audysis_reactions.listener_gaze import gaze_output_path, visible_output_path
-from audysis_reactions.output import write_output
-from audysis_reactions.session import find_session_video, session_dir
+from audysis_reactions.output import FPS, output_path_for, save_csv
+from audysis_reactions.session import listener_output
 from audysis_reactions.video import BLENDSHAPE_COLUMNS
-
-FPS = 30
 
 BREATH_SMOOTH_SEC = 1.0
 BREATH_TREND_SEC = 10.0
@@ -28,12 +26,10 @@ SHOULDER_COLUMNS = [
 HEAD_SPEED_COLUMNS = [col + "_speed" for col in HEAD_ANGLE_COLUMNS]
 
 
-def target_paths(target: dict) -> tuple[str, Path]:
-    video_name = find_session_video(target["session_id"], "listener")["original_name"]
-    return video_name, session_dir(target["session_name"]) / "listener"
+motion_output_path = output_path_for("-motion.csv")
 
-def motion_output_path(video_name: str, output_dir: Path) -> Path:
-    return output_dir / (Path(video_name).stem + "-motion.csv")
+def target_paths(target: dict) -> tuple[str, Path]:
+    return listener_output(target)
 
 def output_path(target: dict) -> Path:
     video_name, listener_dir = target_paths(target)
@@ -41,9 +37,6 @@ def output_path(target: dict) -> Path:
 
 def load_models() -> None:
     return None
-
-def unload_models(model: None):
-    pass
 
 #呼吸による身体移動の取得
 def rolling_mean(values: pd.Series, seconds: float) -> pd.Series:
@@ -99,6 +92,5 @@ def run_motion_table(model: None, target: dict, progress):
     table["breath_signal"] = breath_signal(df, moving)
     table["breath_phase"] = breath_phase(table["breath_signal"])
 
-    with write_output(output_path(target)) as temp_path:
-        table.to_csv(temp_path, index = False)
+    save_csv(table, output_path(target))
     progress(len(table), len(table))

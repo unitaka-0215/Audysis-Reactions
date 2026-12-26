@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { jsonRequest, loadJson } from './api'
 import { exclusionTotalMs, reviewWarnings, type ReviewInterval, type SessionState, type VideoTiming } from './sessionState'
 
 function timestamp(ms: number) {
@@ -77,11 +78,7 @@ function TimingEditor({ timing, url, current, seek }: {
     setSaving(true)
     setError('')
     try {
-      const response = await fetch(url + '/timing', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ speaker_ms, listener_ms, remove }),
-      })
+      const response = await fetch(url + '/timing', jsonRequest('POST', { speaker_ms, listener_ms, remove }))
       const body = await response.json()
       if (!response.ok) throw new Error(response.status === 400 ? body.detail : '対応点を保存できませんでした')
       setAnchors(body.anchors)
@@ -137,34 +134,20 @@ export function ReviewExclusions({ sessionId, time, seek, extremes }: ReviewProp
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
 
-  useEffect(() => {
-    const controller = new AbortController()
-    async function load() {
-      try {
-        const response = await fetch(url + '/summary', { signal: controller.signal })
-        if (!response.ok) throw new Error()
-        const session: SessionState = await response.json()
-        if (!controller.signal.aborted) {
-          setSummary({ warnings: reviewWarnings(session), intervals: session.review_exclusions, timing: session.video_timing })
-        }
-      } catch {
-        if (!controller.signal.aborted) setError('警告と除外区間を取得できませんでした')
-      }
-    }
-    load()
-    return () => controller.abort()
-  }, [url])
+  useEffect(() => loadJson<SessionState>(
+    url + '/summary',
+    (session) => setSummary({
+      warnings: reviewWarnings(session), intervals: session.review_exclusions, timing: session.video_timing,
+    }),
+    () => setError('警告と除外区間を取得できませんでした'),
+  ), [url])
 
   async function save(interval: ReviewInterval, remove = false) {
     if (!summary || saving) return
     setError('')
     setSaving(true)
     try {
-      const response = await fetch(url + '/exclusions', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...interval, remove }),
-      })
+      const response = await fetch(url + '/exclusions', jsonRequest('POST', { ...interval, remove }))
       if (!response.ok) {
         if (response.status !== 400) throw new Error()
         setError((await response.json()).detail)

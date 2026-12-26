@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { errorDetail } from './api'
 
 //登録セッションと出力の削除
 function ResetData() {
@@ -12,9 +13,8 @@ function ResetData() {
     setMessage('')
     try {
       const response = await fetch('/api/reset', { method: 'POST' })
-      const body = await response.json()
       if (!response.ok) {
-        setMessage(body.detail ?? 'リセットできませんでした')
+        setMessage(await errorDetail(response, 'リセットできませんでした'))
         return
       }
       window.location.reload()

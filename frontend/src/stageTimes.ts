@@ -1,20 +1,7 @@
-import type { Device, SessionState, StageState } from './sessionState'
-
-type Interval = { start: number; end: number }
-
-// 同時に3工程以上が動いても、同じ時間帯は1回だけ数える。
-function activeSeconds(intervals: Interval[]) {
-  let end = -Infinity
-  let duration = 0
-  for (const span of intervals.sort((a, b) => a.start - b.start)) {
-    duration += Math.max(0, span.end - Math.max(span.start, end))
-    end = Math.max(end, span.end)
-  }
-  return duration / 1000
-}
+import { isFinished, unionLength, type Device, type SessionState, type StageState } from './sessionState.ts'
 
 function summarize(stages: StageState[]) {
-  const intervals: Interval[] = []
+  const intervals: { start: number; end: number }[] = []
   let total = 0
   let complete = true
   for (const stage of stages) {
@@ -29,13 +16,13 @@ function summarize(stages: StageState[]) {
     }
     intervals.push({ start, end })
   }
-  const active = complete ? activeSeconds(intervals) : null
+  const active = complete ? unionLength(intervals) / 1000 : null
   return { total, active, overlap: active === null ? null : Math.max(0, total - active) }
 }
 
 export function stageTimes(sessions: SessionState[]) {
   const groups = sessions.map((session) => session.stages.filter((stage) =>
-    stage.device !== 'manual' && (stage.status === 'done' || stage.status === 'error') && stage.actual_sec !== null,
+    stage.device !== 'manual' && isFinished(stage) && stage.actual_sec !== null,
   )).filter((group) => group.length > 0)
 
   function row(device?: Device) {

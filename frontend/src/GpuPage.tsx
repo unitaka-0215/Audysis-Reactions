@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from 'react'
-import PhaseBadge from './PhaseBadge'
+import { useCallback, useRef, useState } from 'react'
+import { LoadStatus, SessionTitle } from './SessionParts'
 import StageQueue from './StageQueue'
-import { ROLE_LABELS, STATUS_LABELS, WORKER_STOPPED_MESSAGE, clipsText, deviceQueue, formatSeconds } from './sessionState'
-import type { SessionState, SessionsResponse, StageState } from './sessionState'
+import { ROLE_LABELS, STATUS_LABELS, clipsText, deviceQueue, formatSeconds, isFinished } from './sessionState'
+import type { SessionState, StageState } from './sessionState'
+import { useSessions } from './useSessions'
 
 const POLL_MS = 3000
 
@@ -19,70 +20,46 @@ function progressText(stage: StageState, now: number): string {
   if (stage.status === 'processing' && stage.started_at) {
     parts.push(formatSeconds((now - Date.parse(stage.started_at)) / 1000))
   }
-  if ((stage.status === 'done' || stage.status === 'error') && stage.actual_sec !== null) {
+  if (isFinished(stage) && stage.actual_sec !== null) {
     parts.push(formatSeconds(stage.actual_sec))
   }
   return parts.join(' · ')
 }
 
+//結果画面への移行
+function moveWhenFinished(watched: Set<string>, sessions: SessionState[]) {
+  sessions
+    .filter((session) => session.running && session.phase === 1 && !session.halt_reason)
+    .forEach((session) => watched.add(session.id))
+  const finished = sessions.some(
+    (session) => watched.has(session.id) && !session.running && (session.phase >= 2 || session.halt_reason),
+  )
+  if (finished && !sessions.some((session) => session.running)) {
+    watched.clear()
+    window.location.hash = '#/results'
+  }
+}
+
 //GPUの処理と確認画面
 function GpuPage() {
-  const [sessions, setSessions] = useState<SessionState[]>([])
-  const [workerAlive, setWorkerAlive] = useState(true)
-  const [message, setMessage] = useState('')
   const [now, setNow] = useState(() => Date.now())
   const gpuSessionIds = useRef(new Set<string>())
-
-  useEffect(() => {
-    function moveWhenFinished(sessions: SessionState[]) {
-      const watched = gpuSessionIds.current
-      sessions
-        .filter((session) => session.running && session.phase === 1 && !session.halt_reason)
-        .forEach((session) => watched.add(session.id))
-      const finished = sessions.some(
-        (session) => watched.has(session.id) && !session.running && (session.phase >= 2 || session.halt_reason),
-      )
-      if (finished && !sessions.some((session) => session.running)) {
-        watched.clear()
-        window.location.hash = '#/results'
-      }
-    }
-
-    async function load() {
-      try {
-        const response = await fetch('/api/sessions/all')
-        if (!response.ok) throw new Error(`HTTP ${response.status}`)
-        const body: SessionsResponse = await response.json()
-        setSessions(body.sessions)
-        moveWhenFinished(body.sessions)
-        setWorkerAlive(body.worker_alive)
-        setNow(Date.now())
-        setMessage('')
-      } catch {
-        setMessage('処理状態を取得できませんでした')
-      }
-    }
-
-    load()
-    const timer = setInterval(load, POLL_MS)
-    return () => clearInterval(timer)
+  const onLoad = useCallback((sessions: SessionState[]) => {
+    moveWhenFinished(gpuSessionIds.current, sessions)
+    setNow(Date.now())
   }, [])
+  const { sessions, workerAlive, message } = useSessions({ pollMs: POLL_MS, onLoad })
 
   return (
     <section id="gpu">
       <h2>GPU処理・結果の確認</h2>
       <div className="session-progress">
-        {message && <p className="status error">{message}</p>}
-        {!workerAlive && <p className="status warning">{WORKER_STOPPED_MESSAGE}</p>}
+        <LoadStatus message={message} workerAlive={workerAlive} />
         <StageQueue device="gpu" group={deviceQueue(sessions, 'gpu')} now={now} />
         {sessions.length === 0 && <p className="note">登録されたセッションはありません</p>}
         {sessions.map((session) => (
           <div key={session.id} className="session">
-            <h3>
-              {session.name}
-              <PhaseBadge session={session} />
-              {session.running && <span className="detail">処理待ち・処理中</span>}
-            </h3>
+            <SessionTitle session={session} detail={session.running && '処理待ち・処理中'} />
             {session.halt_reason && <p className="status error">{session.halt_reason}</p>}
             <table>
               <thead>

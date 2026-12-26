@@ -4,7 +4,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from faster_whisper import WhisperModel
-from audysis_reactions.output import continuous_transcript, transcript_output_path, write_output
+from audysis_reactions.output import continuous_transcript, output_path_for, save_csv, transcript_output_path, write_output
 from audysis_reactions.speaker_audio import wav_output_path, speech_output_path, load_wav, AUDIO_SAMPLE_RATE
 from audysis_reactions.speaker_stream import SAMPLE_HZ
 
@@ -16,6 +16,9 @@ WHISPER_MODEL_DIR = "models/whisper"
 WHISPER_LANGUAGE = "ja"
 WHISPER_BEAM_SIZE = 5
 
+WHISPER_USE_CONTEXT = False
+WHISPER_MIN_SILENCE_MS = 2000
+
 RECEIVE_COLUMNS = ["confirmed_ms", "transcribe_ms", "received_ms", "received_frame"]
 SEGMENT_COLUMNS = ["transcript_segment", "speech_segment", "start_ms", "end_ms", "start_frame", "end_frame",
                    "text", "avg_logprob", "no_speech_prob", "compression_ratio"] + RECEIVE_COLUMNS + ["speech_segments"]
@@ -23,8 +26,7 @@ WORD_COLUMNS = ["transcript_segment", "speech_segment", "start_ms", "end_ms", "s
                 "word", "probability"] + RECEIVE_COLUMNS + ["speech_segments"]
 
 
-def words_output_path(video_name: str, output_dir: Path) -> Path:
-    return output_dir / (Path(video_name).stem + "-words.csv")
+words_output_path = output_path_for("-words.csv")
 
 def load_whisper() -> WhisperModel:
     return WhisperModel(WHISPER_MODEL, device = WHISPER_DEVICE, compute_type = WHISPER_COMPUTE_TYPE,
@@ -59,7 +61,7 @@ def speech_timeline(speech: pd.DataFrame):
     return timing
 
 
-# セッション全体を一度に渡し、Whisper内部の認識窓をまたいで直前の文脈を使う。
+# 音声の書き起こし
 def transcribe(model: WhisperModel, samples: np.ndarray, speech: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     segments = []
     words = []
@@ -70,7 +72,8 @@ def transcribe(model: WhisperModel, samples: np.ndarray, speech: pd.DataFrame) -
     started = time.perf_counter()
     results, _ = model.transcribe(
         samples, language=WHISPER_LANGUAGE, beam_size=WHISPER_BEAM_SIZE, word_timestamps=True,
-        vad_filter=False, condition_on_previous_text=True,
+        vad_filter=True, vad_parameters={"min_silence_duration_ms": WHISPER_MIN_SILENCE_MS},
+        condition_on_previous_text=WHISPER_USE_CONTEXT,
     )
     for number, result in enumerate(results, 1):
         elapsed_ms = (time.perf_counter() - started) * 1000
@@ -84,10 +87,6 @@ def transcribe(model: WhisperModel, samples: np.ndarray, speech: pd.DataFrame) -
             words.append({**receive, **timing(word.start, word.end),
                           "word": word.word.strip(), "probability": word.probability})
     return pd.DataFrame(segments, columns = SEGMENT_COLUMNS), pd.DataFrame(words, columns = WORD_COLUMNS)
-
-def save_csv(df: pd.DataFrame, path: Path):
-    with write_output(path) as temp_path:
-        df.to_csv(temp_path, index = False)
 
 #文字起こしの実行
 def process_transcript(video_name: str, audio_dir: Path, output_dir: Path):

@@ -11,10 +11,9 @@ from tempfile import TemporaryDirectory
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
 from audysis_reactions import session
-from audysis_reactions.output import continuous_transcript, fps_output_path, write_output
+from audysis_reactions.output import FPS, continuous_transcript, fps_output_path, write_output
 
 
-FPS = 30
 EXPORT_LOCK = threading.Lock()
 FRAME_TABLES = {
     "speaker/video": ("normalize",),

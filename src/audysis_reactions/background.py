@@ -8,12 +8,11 @@ import pandas as pd
 import torch
 import torch.nn.functional as F
 from audysis_reactions.face_parts import face_box, row_points, FACE_BOX_POINTS
-from audysis_reactions.output import write_output
-from audysis_reactions.session import find_session_video, session_dir, OUTPUT_FOLDERS
-from audysis_reactions.video import normalize_output_path, VIDEO_ENCODE_ARGS
+from audysis_reactions.output import FPS, output_path_for, save_csv, write_output
+from audysis_reactions.session import listener_output, session_dir, OUTPUT_FOLDERS
+from audysis_reactions.video import iter_frames, normalize_output_path, open_video, VIDEO_ENCODE_ARGS
 
 BACKGROUND_DEVICE = "cuda"
-FPS = 30
 
 SAM2_MODEL = "facebook/sam2.1-hiera-large"
 MATANYONE_MODEL = "PeiqingYang/MatAnyone2"
@@ -35,13 +34,11 @@ BACKGROUND_COLUMNS = ["clip_id", "anchor_offset", "background_path", "error"]
 SNAPSHOT_COUNT = 3
 
 
-def target_paths(target: dict) -> tuple[str, Path, Path]:
-    video_name = find_session_video(target["session_id"], "listener")["original_name"]
-    root = session_dir(target["session_name"]) / "listener"
-    return video_name, normalize_output_path(video_name, root / OUTPUT_FOLDERS["listener"]), root / "background"
+background_output_path = output_path_for("-background.csv")
 
-def background_output_path(video_name: str, output_dir: Path) -> Path:
-    return output_dir / (Path(video_name).stem + "-background.csv")
+def target_paths(target: dict) -> tuple[str, Path, Path]:
+    video_name, root = listener_output(target)
+    return video_name, normalize_output_path(video_name, root / OUTPUT_FOLDERS["listener"]), root / "background"
 
 def output_path(target: dict) -> Path:
     video_name, _, output_dir = target_paths(target)
@@ -53,9 +50,6 @@ def load_models() -> dict:
     sam = SAM2ImagePredictor.from_pretrained(SAM2_MODEL, device = BACKGROUND_DEVICE)
     matting = MatAnyone2.from_pretrained(MATANYONE_MODEL).to(BACKGROUND_DEVICE).eval()
     return {"sam": sam, "matting": matting}
-
-def unload_models(models: dict):
-    models.clear()
 
 
 #人の特徴点を取得する
@@ -90,21 +84,13 @@ def resize(image: torch.Tensor, size: tuple[int, int]) -> torch.Tensor:
 
 #動画からフレームを読み込み
 def read_frames(path: Path) -> tuple[list[torch.Tensor], int]:
-    cap = cv2.VideoCapture(str(path))
-    if not cap.isOpened():
-        raise ValueError(path.name + "を開けませんでした")
     frames = []
-    try:
+    with open_video(path, path.name + "を開けませんでした") as cap:
         width, height = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
         size = scaled_size(height, width, OUTPUT_SHORT_SIDE)
-        while True:
-            ret, frame = cap.read()
-            if not ret:
-                break
+        for frame in iter_frames(cap):
             rgb = torch.from_numpy(frame).to(BACKGROUND_DEVICE).permute(2, 0, 1).flip(0)
             frames.append(resize(rgb, size).round().byte())
-    finally:
-        cap.release()
     return frames, min(width, height)
 
 
@@ -204,8 +190,7 @@ def run_background(models: dict, target: dict, progress):
                              "background_path": path.relative_to(output_dir).as_posix()})
             progress(i + 1, len(clip_table))
 
-    with write_output(background_output_path(video_name, output_dir)) as temp_path:
-        pd.DataFrame(rows, columns = BACKGROUND_COLUMNS).to_csv(temp_path, index = False)
+    save_csv(pd.DataFrame(rows, columns = BACKGROUND_COLUMNS), background_output_path(video_name, output_dir))
 
     if snapshots:
         write_snapshots(snapshots, video_name, session_dir(target["session_name"]) / "speaker" / OUTPUT_FOLDERS["speaker"])

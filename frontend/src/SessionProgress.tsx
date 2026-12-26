@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react'
-import PhaseBadge from './PhaseBadge'
+import { fetchJson } from './api'
 import QualityNotes from './QualityNotes'
+import { LoadStatus, SessionTitle } from './SessionParts'
 import StageQueue from './StageQueue'
 import { CompletedCpuStages } from './TimeSummary'
-import { ROLE_LABELS, WORKER_STOPPED_MESSAGE, deviceQueue } from './sessionState'
+import { ROLE_LABELS, deviceQueue, isFinished } from './sessionState'
 import type { QueueGroup, Role, SessionState, SessionsResponse } from './sessionState'
 
 export type StartResult = {
@@ -41,9 +42,7 @@ function SessionProgress({ start, onRunningChange }: SessionProgressProps) {
 
     async function load() {
       try {
-        const response = await fetch(`/api/sessions?${query}`)
-        if (!response.ok) throw new Error(`HTTP ${response.status}`)
-        const body: SessionsResponse = await response.json()
+        const body = await fetchJson<SessionsResponse>(`/api/sessions?${query}`)
         if (cancelled) return
         setMessage('')
         setSessions(body.sessions)
@@ -54,7 +53,7 @@ function SessionProgress({ start, onRunningChange }: SessionProgressProps) {
         // 前処理の終了後もGPU工程の合間に動作値の表やクリップが作成される。
         const pending = body.sessions.some((session) =>
           session.cpu_running || (session.running && session.stages.some((stage) =>
-            stage.device === 'cpu' && stage.runnable && stage.status !== 'done' && stage.status !== 'error',
+            stage.device === 'cpu' && stage.runnable && !isFinished(stage),
           )),
         )
         if (!pending) return
@@ -74,8 +73,7 @@ function SessionProgress({ start, onRunningChange }: SessionProgressProps) {
 
   return (
     <div className="session-progress">
-      {message && <p className="status error">{message}</p>}
-      {running && !workerAlive && <p className="status warning">{WORKER_STOPPED_MESSAGE}</p>}
+      <LoadStatus message={message} workerAlive={!running || workerAlive} />
       {running && queue && <StageQueue device="cpu" group={queue} now={now} />}
       {start.errors.length > 0 && (
         <div className="status error">
@@ -103,11 +101,7 @@ function SessionProgress({ start, onRunningChange }: SessionProgressProps) {
       )}
       {sessions.map((session) => (
         <div key={session.id} className="session">
-          <h3>
-            {session.name}
-            <PhaseBadge session={session} />
-            {session.cpu_running && <span className="detail">処理中</span>}
-          </h3>
+          <SessionTitle session={session} detail={session.cpu_running && '処理中'} />
           {session.halt_reason && <p className="status error">{session.halt_reason}</p>}
           <table>
             <thead>
@@ -125,10 +119,7 @@ function SessionProgress({ start, onRunningChange }: SessionProgressProps) {
                   <td className={video.status === 'error' ? 'error' : ''}>
                     {video.step}
                     {video.error && <span className="detail">{video.error}</span>}
-                    {video.warnings.map((warning) => (
-                      <span key={warning} className="detail warning">⚠ {warning}</span>
-                    ))}
-                    <QualityNotes session={session} role={video.role} />
+                    <QualityNotes session={session} video={video} />
                   </td>
                 </tr>
               ))}

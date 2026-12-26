@@ -1,20 +1,26 @@
 import { qualityWarnings } from './sessionState'
-import type { Role, SessionState } from './sessionState'
+import type { SessionState, VideoState } from './sessionState'
 
-//各品質項目を取得する
-function QualityNotes({ session, role }: { session: SessionState; role: Role }) {
-  const items = qualityWarnings(session, role)
-  if (items.length === 0) return null
+//動画警告と品質項目
+function QualityNotes({ session, video }: { session: SessionState; video: VideoState }) {
+  const items = qualityWarnings(session, video.role)
 
   return (
-    <details className="quality-notes">
-      <summary>⚠ 品質の要確認 {items.length}件</summary>
-      {items.map((item) => (
-        <span key={item.label} className="detail warning">
-          {item.label}: {item.detail}
-        </span>
+    <>
+      {video.warnings.map((warning) => (
+        <span key={warning} className="detail warning">⚠ {warning}</span>
       ))}
-    </details>
+      {items.length > 0 && (
+        <details className="quality-notes">
+          <summary>⚠ 品質の要確認 {items.length}件</summary>
+          {items.map((item) => (
+            <span key={item.label} className="detail warning">
+              {item.label}: {item.detail}
+            </span>
+          ))}
+        </details>
+      )}
+    </>
   )
 }
 

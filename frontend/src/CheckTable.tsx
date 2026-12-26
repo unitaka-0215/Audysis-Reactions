@@ -1,13 +1,11 @@
-import { CHECK_LABELS, CHECK_STATUS_LABELS, ROLE_LABELS, formatSeconds } from './sessionState'
-import type { CheckStep, SessionState } from './sessionState'
-
-const CHECK_STEPS: CheckStep[] = ['cpu', 'gpu', 'overall']
+import { CHECK_LABELS, CHECK_STATUS_LABELS, CHECK_STEPS, formatSeconds, stageLabel } from './sessionState'
+import type { SessionState } from './sessionState'
 
 function stageTimes(session: SessionState): Map<string, number> {
   return new Map(
     session.stages
       .filter((stage) => stage.actual_sec !== null)
-      .map((stage) => [stage.label + '(' + ROLE_LABELS[stage.role] + ')', stage.actual_sec!]),
+      .map((stage) => [stageLabel(stage), stage.actual_sec!]),
   )
 }
 

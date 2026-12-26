@@ -2,18 +2,16 @@ import math
 import subprocess
 import time
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, closing
+from collections.abc import Callable
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
-import cv2
-import mediapipe as mp
 import numpy as np
 import pandas as pd
 from audysis_reactions.output import write_output
 from audysis_reactions.video import create_landmarker, face_from_result, frame_features, calc_mode, speed_columns
 from audysis_reactions.video import calc_eye_features, save_normalize_csv, SPEED_FRAMES, POINTS, calc_head_angles
-from audysis_reactions.video import read_frames, VIDEO_ENCODE_ARGS
+from audysis_reactions.video import open_video, read_frames, detect_ahead, VIDEO_ENCODE_ARGS
 from audysis_reactions.body import create_pose_landmarker, create_hand_landmarker, detect_pose, detect_hands, assign_hands
 from audysis_reactions.body import body_features
 from audysis_reactions.body import BODY_SPEED_COLUMNS, BODY_COLUMNS, POSE_POINTS
@@ -141,6 +139,26 @@ class OneEuroFilter:
         self.prev = (t_sec, x, dx)
         return x
 
+#各列のスムージング
+class FeatureSmoother:
+    def __init__(self, group: Callable[[str], str] = smoothing_group):
+        self.group = group
+        self.filters: dict[str, OneEuroFilter] = {}
+
+    def __call__(self, features: dict, t_sec: float) -> dict:
+        result = {}
+        for col, value in features.items():
+            if value is None:
+                self.filters.pop(col, None)
+                result[col] = None
+            elif col in UNSMOOTHED_COLUMNS:
+                result[col] = value
+            else:
+                if col not in self.filters:
+                    self.filters[col] = OneEuroFilter(*ONE_EURO_PARAMS[self.group(col)])
+                result[col] = self.filters[col](value, t_sec)
+        return result
+
 #補正期間から基準値を定める
 class CalibratedScale:
     def __init__(self):
@@ -183,29 +201,14 @@ def sampled_frames(frames):
         yield SourceFrame(*latest, round(origin + tick * 1000 / SAMPLE_HZ), 1)
 
 
+#話し手の動作検出
 def detect_frames(frames, face, pose, hands):
-    # 検出器ごとに1スレッドで時刻順を保証し、次の1枚だけを先行させる。
-    with ExitStack() as stack:
-        face_pool, pose_pool, hand_pool = [
-            stack.enter_context(ThreadPoolExecutor(max_workers=1)) for _ in range(3)
-        ]
-        pending = None
-        rgb = None
-        for source in sampled_frames(frames):
-            height, width = source.image.shape[:2]
-            rgb = cv2.cvtColor(source.image, cv2.COLOR_BGR2RGB, dst=rgb)
-            # mp.Image は生成時に画素をコピーするので変換用バッファは再利用できる。
-            image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
-            ts = source.detection_ms
-            current = (source,
-                       face_pool.submit(timed, face.detect_for_video, image, ts),
-                       pose_pool.submit(timed, detect_pose, image, pose, ts, width, height),
-                       hand_pool.submit(timed, detect_hands, image, hands, ts, width, height))
-            if pending is not None:
-                yield pending
-            pending = current
-        if pending is not None:
-            yield pending
+    sources = (((source,), source.image, source.detection_ms) for source in sampled_frames(frames))
+    return detect_ahead(sources, [
+        lambda image, ts, width, height: timed(face.detect_for_video, image, ts),
+        lambda image, ts, width, height: timed(detect_pose, image, pose, ts, width, height),
+        lambda image, ts, width, height: timed(detect_hands, image, hands, ts, width, height),
+    ])
 
 
 class SpeakerStream:
@@ -215,7 +218,7 @@ class SpeakerStream:
         self.tick = 0
         self.quality = FrameQuality()
         self.scale = CalibratedScale()
-        self.filters: dict[str, OneEuroFilter] = {}
+        self.smooth = FeatureSmoother()
         self.history: deque[dict] = deque(maxlen = SPEED_FRAMES)
 
     #現在フレームを解析する
@@ -273,21 +276,6 @@ class SpeakerStream:
         self.tick += 1
         return row
 
-    #未検出列をスムージングする
-    def smooth(self, features: dict, t_sec: float) -> dict:
-        result = {}
-        for col, value in features.items():
-            if value is None:
-                self.filters.pop(col, None)
-                result[col] = None
-            elif col in UNSMOOTHED_COLUMNS:
-                result[col] = value
-            else:
-                if col not in self.filters:
-                    self.filters[col] = OneEuroFilter(*ONE_EURO_PARAMS[smoothing_group(col)])
-                result[col] = self.filters[col](value, t_sec)
-        return result
-
     def speeds(self, row: dict) -> dict:
         past = self.history[0] if len(self.history) == SPEED_FRAMES else None
         result = {}
@@ -339,29 +327,24 @@ class AlignedVideoWriter:
 
 #フレームごとの特徴量を解析
 def analyze_speaker(path: Path, video_path: Path) -> pd.DataFrame:
-    cap = cv2.VideoCapture(str(path))
-    if not cap.isOpened():
-        raise ValueError("動画を開けませんでした。パスを確認してください。")
-
     rows = []
-    parser = create_face_parser(PARSER_DEVICE)
-    try:
-        with write_output(video_path) as temp_path, AlignedVideoWriter(path, temp_path) as writer, \
-                create_landmarker() as landmarker, create_pose_landmarker() as pose_landmarker, \
-                create_hand_landmarker() as hand_landmarker, closing(read_frames(cap)) as frames, \
-                closing(detect_frames(frames, landmarker, pose_landmarker, hand_landmarker)) as detections:
-            stream = SpeakerStream(parser)
-            for source, *jobs in detections:
-                for offset in range(source.count):
-                    rows.append(stream.sample(source, jobs if offset == 0 else None))
-                writer.write(source.image, source.count)
-            if not rows:
-                raise ValueError("フレームを取り出せませんでした")
-    #使用中のVRAM数を返す
-    finally:
-        cap.release()
-        stream = parser = None
-        release_gpu_memory()
+    with open_video(path) as cap:
+        parser = create_face_parser(PARSER_DEVICE)
+        try:
+            with write_output(video_path) as temp_path, AlignedVideoWriter(path, temp_path) as writer, \
+                    create_landmarker() as landmarker, create_pose_landmarker() as pose_landmarker, \
+                    create_hand_landmarker() as hand_landmarker, closing(read_frames(cap)) as frames, \
+                    closing(detect_frames(frames, landmarker, pose_landmarker, hand_landmarker)) as detections:
+                stream = SpeakerStream(parser)
+                for source, *jobs in detections:
+                    for offset in range(source.count):
+                        rows.append(stream.sample(source, jobs if offset == 0 else None))
+                    writer.write(source.image, source.count)
+                if not rows:
+                    raise ValueError("フレームを取り出せませんでした")
+        finally:
+            stream = parser = None
+            release_gpu_memory()
 
     return pd.DataFrame(rows)
 

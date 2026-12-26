@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { errorDetail, jsonRequest } from './api'
 import SessionProgress from './SessionProgress'
 import type { StartResult } from './SessionProgress'
 
@@ -15,20 +16,15 @@ function FolderProcess() {
     setStarting(true)
     setMessage('')
     try {
-      const response = await fetch('/api/process-folders', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          speaker_dir: speakerDir,
-          listener_dir: listenerDir,
-        }),
-      })
-      const body = await response.json()
+      const response = await fetch('/api/process-folders', jsonRequest('POST', {
+        speaker_dir: speakerDir,
+        listener_dir: listenerDir,
+      }))
       if (!response.ok) {
-        setMessage(body.detail ?? '処理を開始できませんでした')
+        setMessage(await errorDetail(response, '処理を開始できませんでした'))
         return
       }
-      setStart(body)
+      setStart(await response.json())
       setStartCount((count) => count + 1)
     } catch {
       setMessage('処理を開始できませんでした')

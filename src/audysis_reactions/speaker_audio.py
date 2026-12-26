@@ -6,7 +6,7 @@ import numpy as np
 import onnxruntime as ort
 import pandas as pd
 import parselmouth
-from audysis_reactions.output import write_output
+from audysis_reactions.output import output_path_for, save_csv, write_output
 
 AUDIO_SAMPLE_RATE = 16000
 
@@ -31,14 +31,9 @@ VAD_WINDOW_MS = VAD_WINDOW * 1000 / AUDIO_SAMPLE_RATE
 PITCH_WINDOW_SAMPLES = int(3 / PITCH_FLOOR_HZ * AUDIO_SAMPLE_RATE) + 16
 
 
-def wav_output_path(video_name: str, output_dir: Path) -> Path:
-    return output_dir / (Path(video_name).stem + ".wav")
-
-def speech_output_path(video_name: str, output_dir: Path) -> Path:
-    return output_dir / (Path(video_name).stem + "-speech.csv")
-
-def voice_output_path(video_name: str, output_dir: Path) -> Path:
-    return output_dir / (Path(video_name).stem + "-voice.csv")
+wav_output_path = output_path_for(".wav")
+speech_output_path = output_path_for("-speech.csv")
+voice_output_path = output_path_for("-voice.csv")
 
 #音声でーたの取り出し
 def extract_audio(input_path: Path, wav_path: Path):
@@ -196,10 +191,6 @@ def analyze_voice(samples: np.ndarray, timeline: pd.DataFrame) -> tuple[pd.DataF
         columns = ["speech_segment", "start_ms", "end_ms", "duration_ms", "confirmed_ms"],
     )
     return voice, speech
-
-def save_csv(df: pd.DataFrame, path: Path):
-    with write_output(path) as temp_path:
-        df.to_csv(temp_path, index = False)
 
 #発話特徴の結果を保存する
 def process_speaker_audio(input_path: Path, video_name: str, csv_path: Path, output_dir: Path):

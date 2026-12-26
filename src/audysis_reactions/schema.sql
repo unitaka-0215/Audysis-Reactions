@@ -104,6 +104,14 @@ CREATE TABLE IF NOT EXISTS session_stages (
     PRIMARY KEY (session_id, stage_id, role)
 );
 
+-- 前処理が完了した動画
+CREATE VIEW IF NOT EXISTS finished_videos AS
+SELECT s.id AS session_id, s.name AS session_name, s.created_at, v.role, v.original_name, st.stage_id
+FROM sessions s
+JOIN videos v ON v.session_id = s.id
+JOIN session_stages st ON st.session_id = s.id AND st.role = v.role
+WHERE st.status = 'done';
+
 -- ジョブの動作記録
 CREATE TABLE IF NOT EXISTS workers (
     id TEXT PRIMARY KEY,
@@ -137,15 +145,15 @@ INSERT INTO stages (id, label, role, device, version, output_folder, sort_order)
     ('validate', '動画の検証', 'each', 'cpu', 1, 'input', 1),
     ('speaker_video', '話し手30Hz逐次解析', 'speaker', 'cpu', 5, 'video', 2),
     ('speaker_audio', '音声抽出', 'speaker', 'cpu', 2, 'audio', 3),
-    ('transcript', '文字起こし', 'speaker', 'cpu', 2, 'transcript', 4),
+    ('transcript', '文字起こし', 'speaker', 'cpu', 3, 'transcript', 4),
     ('listener_video', '聞き手30fps変換', 'listener', 'cpu', 1, 'features', 5),
     ('features', 'MediaPipe解析', 'listener', 'cpu', 4, 'features', 6),
     ('gaze', '視線推定・顔の隠れ判定', 'listener', 'gpu', 4, 'gaze', 7),
     ('motion', '動作値の表', 'listener', 'cpu', 1, 'motion', 8),
-    ('clips', 'クリップ切出し', 'listener', 'cpu', 1, 'clips', 9),
-    ('background', '背景除去', 'listener', 'gpu', 1, 'background', 10),
-    ('actions', '動作観察', 'listener', 'gpu', 1, 'actions', 11),
-    ('labels', '発話・行動の分類と対応付け(LLM)', 'common', 'gpu', 1, 'labels', 12),
+    ('clips', 'クリップ切出し', 'listener', 'cpu', 2, 'clips', 9),
+    ('background', '背景除去', 'listener', 'gpu', 2, 'background', 10),
+    ('actions', '動作観察', 'listener', 'gpu', 2, 'actions', 11),
+    ('labels', '発話・行動の分類と対応付け(LLM)', 'common', 'gpu', 2, 'labels', 12),
     ('review', 'レビュー', 'common', 'manual', 1, 'review', 13),
     ('dataset', 'データセット作成', 'common', 'cpu', 1, 'dataset', 14)
 ON CONFLICT (id) DO UPDATE SET

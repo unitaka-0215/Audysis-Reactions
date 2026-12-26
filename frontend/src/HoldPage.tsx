@@ -1,9 +1,11 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useState } from 'react'
+import { errorDetail } from './api'
 import CheckTable from './CheckTable'
-import PhaseBadge from './PhaseBadge'
 import QualityNotes from './QualityNotes'
-import { CHECK_LABELS, ROLE_LABELS, WORKER_STOPPED_MESSAGE } from './sessionState'
-import type { CheckStep, SessionState, SessionsResponse, VideoState } from './sessionState'
+import { LoadStatus, SessionGroup, SessionTitle } from './SessionParts'
+import { CHECK_LABELS, CHECK_STEPS, ROLE_LABELS } from './sessionState'
+import type { SessionState, VideoState } from './sessionState'
+import { useSessions } from './useSessions'
 
 const POLL_MS = 2000
 
@@ -15,8 +17,6 @@ const ACTION_CONFIRMS: Record<Action, string> = {
   exclude: 'このセッションを除外します。よろしいですか？',
   include: '除外を取り消して保留に戻します。よろしいですか？',
 }
-
-const PHASE_STEPS: CheckStep[] = ['cpu', 'gpu', 'overall']
 
 //動画情報
 function videoInfo(video: VideoState): string {
@@ -35,15 +35,11 @@ type HoldSessionProps = {
 
 function HoldSession({ session, busy, onAction }: HoldSessionProps) {
   const disabled = busy || session.running
-  const step = PHASE_STEPS[session.phase]
+  const step = CHECK_STEPS[session.phase]
 
   return (
     <div className="session">
-      <h3>
-        {session.name}
-        <PhaseBadge session={session} />
-        {session.running && <span className="detail">処理待ち・処理中</span>}
-      </h3>
+      <SessionTitle session={session} detail={session.running && '処理待ち・処理中'} />
       {session.halt_reason && <p className="status error">処理を停止しました: {session.halt_reason}</p>}
       {!session.excluded && step && <p className="note">続行すると{CHECK_LABELS[step]}を通過扱いにして次へ進みます</p>}
       <ul className="video-names">
@@ -51,10 +47,7 @@ function HoldSession({ session, busy, onAction }: HoldSessionProps) {
           <li key={video.role}>
             {ROLE_LABELS[video.role]}: <span className="file-name">{video.original_name}</span>
             <span className="detail">{videoInfo(video)}</span>
-            {video.warnings.map((warning) => (
-              <span key={warning} className="detail warning">⚠ {warning}</span>
-            ))}
-            <QualityNotes session={session} role={video.role} />
+            <QualityNotes session={session} video={video} />
           </li>
         ))}
       </ul>
@@ -76,28 +69,8 @@ function HoldSession({ session, busy, onAction }: HoldSessionProps) {
 
 //保留セッションの確認・操作
 function HoldPage() {
-  const [sessions, setSessions] = useState<SessionState[]>([])
-  const [workerAlive, setWorkerAlive] = useState(true)
-  const [message, setMessage] = useState('')
+  const { sessions, workerAlive, message, setMessage, load } = useSessions({ pollMs: POLL_MS, keepMessage: true })
   const [busyId, setBusyId] = useState<string | null>(null)
-
-  const load = useCallback(async () => {
-    try {
-      const response = await fetch('/api/sessions/all')
-      if (!response.ok) throw new Error(`HTTP ${response.status}`)
-      const body: SessionsResponse = await response.json()
-      setSessions(body.sessions)
-      setWorkerAlive(body.worker_alive)
-    } catch {
-      setMessage('処理状態を取得できませんでした')
-    }
-  }, [])
-
-  useEffect(() => {
-    load()
-    const timer = setInterval(load, POLL_MS)
-    return () => clearInterval(timer)
-  }, [load])
 
   async function runAction(session: SessionState, action: Action) {
     if (!window.confirm(session.name + '\n' + ACTION_CONFIRMS[action])) return
@@ -106,10 +79,7 @@ function HoldPage() {
     setMessage('')
     try {
       const response = await fetch('/api/sessions/' + session.id + '/' + action, { method: 'POST' })
-      if (!response.ok) {
-        const body = await response.json().catch(() => ({}))
-        setMessage(body.detail ?? '操作できませんでした')
-      }
+      if (!response.ok) setMessage(await errorDetail(response, '操作できませんでした'))
       await load()
     } catch {
       setMessage('操作できませんでした')
@@ -120,25 +90,17 @@ function HoldPage() {
 
   const held = sessions.filter((session) => session.halt_reason && !session.excluded)
   const excluded = sessions.filter((session) => session.excluded)
+  const renderSession = (session: SessionState) => (
+    <HoldSession key={session.id} session={session} busy={busyId === session.id} onAction={runAction} />
+  )
 
   return (
     <section id="hold">
       <h2>保留セッション</h2>
       <div className="session-progress">
-        {message && <p className="status error">{message}</p>}
-        {!workerAlive && <p className="status warning">{WORKER_STOPPED_MESSAGE}</p>}
-
-        <h3 className="group-title">保留中のセッション({held.length})</h3>
-        {held.length === 0 && <p className="note">ありません</p>}
-        {held.map((session) => (
-          <HoldSession key={session.id} session={session} busy={busyId === session.id} onAction={runAction} />
-        ))}
-
-        <h3 className="group-title">除外したセッション({excluded.length})</h3>
-        {excluded.length === 0 && <p className="note">ありません</p>}
-        {excluded.map((session) => (
-          <HoldSession key={session.id} session={session} busy={busyId === session.id} onAction={runAction} />
-        ))}
+        <LoadStatus message={message} workerAlive={workerAlive} />
+        <SessionGroup title="保留中のセッション" sessions={held} render={renderSession} />
+        <SessionGroup title="除外したセッション" sessions={excluded} render={renderSession} />
       </div>
     </section>
   )

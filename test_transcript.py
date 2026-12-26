@@ -30,8 +30,9 @@ class ContinuousTranscriptTest(unittest.TestCase):
         model.transcribe.assert_called_once()
         self.assertIs(model.transcribe.call_args.args[0], samples)
         options = model.transcribe.call_args.kwargs
-        self.assertTrue(options["condition_on_previous_text"])
-        self.assertFalse(options["vad_filter"])
+        self.assertFalse(options["condition_on_previous_text"])
+        self.assertTrue(options["vad_filter"])
+        self.assertEqual(options["vad_parameters"], {"min_silence_duration_ms": transcript.WHISPER_MIN_SILENCE_MS})
         self.assertTrue(options["word_timestamps"])
         self.assertEqual(segments.speech_segments.tolist(), ["1|2", ""])
         self.assertEqual(segments.speech_segment.tolist(), [2, 0])

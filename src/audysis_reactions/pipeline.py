@@ -179,8 +179,9 @@ def get_settings(ai_enabled: bool = True) -> dict:
             "compute_type": transcript.WHISPER_COMPUTE_TYPE,
             "language": transcript.WHISPER_LANGUAGE,
             "beam_size": transcript.WHISPER_BEAM_SIZE,
-            "clips": "話し手の音声全体を連続認識し、認識後に発話区間を対応付ける",
-            "condition_on_previous_text": True,
+            "clips": "話し手の音声全体から長い無音を除いて連続認識し、認識後に発話区間を対応付ける",
+            "vad_filter": {"min_silence_duration_ms": transcript.WHISPER_MIN_SILENCE_MS},
+            "condition_on_previous_text": transcript.WHISPER_USE_CONTEXT,
             "received_ms": "音声全体の長さに、認識開始から各結果を取得するまでの累積時間を足した時刻",
         },
     }

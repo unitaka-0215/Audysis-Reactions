@@ -1,16 +1,19 @@
 import hashlib
 import json
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
+#出力動画fps
+FPS = 30
 
-def fps_output_path(path: str | Path, output_dir: Path) -> Path:
-    return output_dir / (Path(path).stem + "-30fps.mp4")
 
+#動画名から出力先を決める
+def output_path_for(suffix: str) -> Callable[[str | Path, Path], Path]:
+    return lambda video_name, output_dir: output_dir / (Path(video_name).stem + suffix)
 
-def transcript_output_path(video_name: str, output_dir: Path) -> Path:
-    return output_dir / (Path(video_name).stem + "-transcript.csv")
+fps_output_path = output_path_for("-30fps.mp4")
+transcript_output_path = output_path_for("-transcript.csv")
 
 def continuous_transcript(parts: Iterable[str | None]) -> str:
     result = []
@@ -39,6 +42,11 @@ def write_output(path: Path) -> Iterator[Path]:
         temp_path.unlink(missing_ok = True)
         raise
     temp_path.replace(path)
+
+#表をCSV保存する
+def save_csv(df, path: Path):
+    with write_output(path) as temp_path:
+        df.to_csv(temp_path, index = False)
 
 
 class ClipCheckpoint:

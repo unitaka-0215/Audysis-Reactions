@@ -7,7 +7,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 import cv2
 import numpy as np
@@ -15,7 +15,7 @@ import mediapipe as mp
 import pandas as pd
 from mediapipe.tasks.python import vision, BaseOptions
 from mediapipe.tasks.python.vision.face_landmarker import Blendshapes
-from audysis_reactions.output import fps_output_path, write_output
+from audysis_reactions.output import fps_output_path, output_path_for, save_csv, write_output
 MODEL_PATH = "models/mediaPipeModels/face_landmarker.task"
 
 
@@ -66,21 +66,35 @@ def camel_case(name: str) -> str:
 BLENDSHAPES = [camel_case(shape.name) for shape in Blendshapes if shape != Blendshapes.NEUTRAL]
 BLENDSHAPE_COLUMNS = ["bs_" + name for name in BLENDSHAPES]
 
-#動画の情報を取得
-def get_video_info(path: str) -> dict:
-    
-  cap = cv2.VideoCapture(path)
-  
-  if cap.isOpened() == False:
-      raise ValueError("動画を開けませんでした。パスを確認してください。")
-  
-  fps = cap.get(cv2.CAP_PROP_FPS)
-  frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-  video_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-  video_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-  video_now_time = int(round(frame_count / fps, 4))
+@contextmanager
+def open_video(path: str | Path, message: str = "動画を開けませんでした。パスを確認してください。") -> Iterator[cv2.VideoCapture]:
+  cap = cv2.VideoCapture(str(path))
+  if not cap.isOpened():
+    raise ValueError(message)
+  try:
+    yield cap
+  finally:
+    cap.release()
 
-  cap.release()
+
+#各コマの読み込み
+def iter_frames(cap) -> Iterator[np.ndarray]:
+  while True:
+    ret, frame = cap.read()
+    if not ret:
+      return
+    yield frame
+
+
+#動画情報の取得
+def get_video_info(path: str) -> dict:
+
+  with open_video(path) as cap:
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    video_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    video_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    video_now_time = int(round(frame_count / fps, 4))
 
   return {
     "fps": fps,
@@ -165,15 +179,6 @@ def create_landmarker(blendshapes: bool = False):
     output_facial_transformation_matrixes = True
    )
   return vision.FaceLandmarker.create_from_options(options)
-
-def run_face_landmarker(frame, landmarker, timestamp):
-  rgb_image = cv2.cvtColor (frame, cv2.COLOR_BGR2RGB)
-  mediapipe_image = mp.Image(image_format = mp.ImageFormat.SRGB, data = rgb_image)
-  return landmarker.detect_for_video(mediapipe_image, timestamp)
-
-#顔特徴点と変換行列の検出
-def detect_face(frame, landmarker, timestamp) -> tuple[list[dict] | None, list | None]:
-  return face_from_result(run_face_landmarker(frame, landmarker, timestamp), frame)
 
 #表情係数の取得
 def blendshape_features(result) -> dict:
@@ -325,41 +330,44 @@ def read_frames(cap) -> Iterator[tuple]:
         pass
 
 
-def listener_detections(frames, fps: float, face, pose, hands):
+def detect_ahead(sources, detectors: list[Callable]) -> Iterator[tuple]:
   """検出器ごとの入力順を維持し、次の1フレームだけを先に処理する。"""
-  from audysis_reactions.body import detect_pose, detect_hands
-
-  with ThreadPoolExecutor(1) as face_pool, ThreadPoolExecutor(1) as pose_pool, ThreadPoolExecutor(1) as hand_pool:
+  with ExitStack() as stack:
+    pools = [stack.enter_context(ThreadPoolExecutor(1)) for _ in detectors]
     pending = None
     rgb = None
-    for index, (frame, _) in enumerate(frames, 1):
-      timestamp = int((index - 1) * 1000 / fps)
+    for info, frame, timestamp in sources:
       height, width = frame.shape[:2]
       # mp.Image が画素をコピーするため、次の変換で同じRGBバッファを使える。
       rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB, dst=rgb)
       image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
-      current = (
-          index, timestamp, width, height,
-          face_pool.submit(face.detect_for_video, image, timestamp),
-          pose_pool.submit(detect_pose, image, pose, timestamp, width, height),
-          hand_pool.submit(detect_hands, image, hands, timestamp, width, height),
-      )
+      jobs = [pool.submit(detect, image, timestamp, width, height) for pool, detect in zip(pools, detectors)]
       if pending is not None:
         yield pending
-      pending = current
+      pending = (*info, *jobs)
     if pending is not None:
       yield pending
+
+#聞き手の動作検出
+def listener_detections(frames, fps: float, face, pose, hands):
+  from audysis_reactions.body import detect_pose, detect_hands
+
+  def sources():
+    for index, (frame, _) in enumerate(frames, 1):
+      timestamp = int((index - 1) * 1000 / fps)
+      height, width = frame.shape[:2]
+      yield (index, timestamp, width, height), frame, timestamp
+
+  return detect_ahead(sources(), [
+    lambda image, ts, width, height: face.detect_for_video(image, ts),
+    lambda image, ts, width, height: detect_pose(image, pose, ts, width, height),
+    lambda image, ts, width, height: detect_hands(image, hands, ts, width, height),
+  ])
 
 
 def extract_timeseries(path:str) -> pd.DataFrame:
   from audysis_reactions.body import create_pose_landmarker, create_hand_landmarker
   from audysis_reactions.body import assign_hands, body_features, BODY_SPEED_COLUMNS
-
-  cap = cv2.VideoCapture(path)
-  if cap.isOpened() == False:
-    raise ValueError("動画を開けませんでした。パスを確認してください。")
-  else:
-    fps = cap.get(cv2.CAP_PROP_FPS)
 
   rows = []
   face_height_depth_values = []
@@ -369,7 +377,8 @@ def extract_timeseries(path:str) -> pd.DataFrame:
     face_height_depth_values.append(value)
     return calc_mode(face_height_depth_values)
 
-  try:
+  with open_video(path) as cap:
+    fps = cap.get(cv2.CAP_PROP_FPS)
     with create_landmarker(blendshapes = True) as landmarker, create_pose_landmarker() as pose_landmarker, \
         create_hand_landmarker() as hand_landmarker, closing(read_frames(cap)) as frames, \
         closing(listener_detections(frames, fps, landmarker, pose_landmarker, hand_landmarker)) as detections:
@@ -387,8 +396,6 @@ def extract_timeseries(path:str) -> pd.DataFrame:
         row |= body_features(pose, assign_hands(hands, labels, pose), min(video_width, video_height))
 
         rows.append(row)
-  finally:
-    cap.release()
 
   df = pd.DataFrame(rows)
   return add_speeds(df, speed_columns() | BODY_SPEED_COLUMNS)
@@ -516,17 +523,18 @@ def blank_failed_frames(df: pd.DataFrame, keep_columns: list[str] = []) -> pd.Da
   return df
 
 
+#顔の検出コマ
+def detected(df: pd.DataFrame) -> pd.Series:
+  return df["success"].astype(str) == "True"
+
+
 #動画ファイルの保存
-def normalize_output_path(video_name: str, output_dir: Path) -> Path:
-  return output_dir / (Path(video_name).stem + "-normalize.csv")
+normalize_output_path = output_path_for("-normalize.csv")
 
 def save_normalize_csv(df: pd.DataFrame, video_name: str, output_dir: Path, keep_columns: list[str] = []) -> Path:
 
   output_path = normalize_output_path(video_name, output_dir)
-  df = blank_failed_frames(df, keep_columns)
-  with write_output(output_path) as temp_path:
-    df.to_csv(temp_path, index = False)
-
+  save_csv(blank_failed_frames(df, keep_columns), output_path)
   return output_path
 
 

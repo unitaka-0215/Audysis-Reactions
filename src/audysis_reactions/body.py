@@ -1,6 +1,4 @@
 import math
-import cv2
-import mediapipe as mp
 from mediapipe.tasks.python import vision, BaseOptions
 from audysis_reactions.video import norm_speed_columns
 
@@ -80,16 +78,6 @@ def detect_hands(mediapipe_image, hand_landmarker, timestamp, width: int, height
     hands = [[to_pixel(landmark, width, height) for landmark in hand] for hand in hand_result.hand_landmarks]
     labels = [handedness[0].category_name for handedness in hand_result.handedness]
     return hands, labels
-
-def detect_body(frame, pose_landmarker, hand_landmarker, timestamp) -> tuple[list[dict] | None, dict]:
-
-    rgb_image = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-    mediapipe_image = mp.Image(image_format = mp.ImageFormat.SRGB, data = rgb_image)
-    height, width = frame.shape[:2]
-
-    pose = detect_pose(mediapipe_image, pose_landmarker, timestamp, width, height)
-    hands, labels = detect_hands(mediapipe_image, hand_landmarker, timestamp, width, height)
-    return pose, assign_hands(hands, labels, pose)
 
 def wrist_distance(hand: list[dict], pose: list[dict], side: str) -> float:
     wrist = pose[15 if side == "left" else 16]

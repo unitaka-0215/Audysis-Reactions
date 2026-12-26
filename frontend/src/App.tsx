@@ -1,6 +1,7 @@
 import { useState, useRef, useMemo, useEffect } from 'react'
 import type { ChangeEvent } from 'react'
 import './App.css'
+import { fetchJson } from './api'
 import FolderProcess from './FolderProcess'
 import GpuPage from './GpuPage'
 import HoldPage from './HoldPage'
@@ -14,12 +15,16 @@ type UploadStatus = 'idle' | 'uploading' | 'done' | 'error'
 
 type Page = 'hold' | 'preprocess' | 'gpu' | 'results' | 'review'
 
+const PAGES: { page: Page; hash: string; label: string }[] = [
+  { page: 'hold', hash: '#/hold', label: '保留セッション' },
+  { page: 'preprocess', hash: '#/', label: '前処理' },
+  { page: 'gpu', hash: '#/gpu', label: 'GPU処理・結果の確認' },
+  { page: 'results', hash: '#/results', label: '処理結果全体の確認' },
+  { page: 'review', hash: '#/review', label: '動画確認' },
+]
+
 function pageFromHash(): Page {
-  if (window.location.hash === '#/review') return 'review'
-  if (window.location.hash === '#/hold') return 'hold'
-  if (window.location.hash === '#/gpu') return 'gpu'
-  if (window.location.hash === '#/results') return 'results'
-  return 'preprocess'
+  return PAGES.find((item) => item.hash === window.location.hash)?.page ?? 'preprocess'
 }
 
 type VideoInputProps = {
@@ -101,12 +106,7 @@ function App() {
 
     setStatus('uploading')
     try {
-      const response = await fetch('/api/upload', {
-        method: 'POST',
-        body: formData,
-      })
-      if (!response.ok) throw new Error(`HTTP ${response.status}`)
-      setStart(await response.json())
+      setStart(await fetchJson<StartResult>('/api/upload', { method: 'POST', body: formData }))
       setStartCount((count) => count + 1)
       setStatus('done')
     } catch {
@@ -121,11 +121,9 @@ function App() {
   return (
     <>
       <nav className="page-nav">
-        <a href="#/hold" className={page === 'hold' ? 'active' : ''}>保留セッション</a>
-        <a href="#/"className={page === 'preprocess' ? 'active' : ''}>前処理</a>
-        <a href="#/gpu" className={page === 'gpu' ? 'active' : ''}>GPU処理・結果の確認</a>
-        <a href="#/results" className={page === 'results' ? 'active' : ''}>処理結果全体の確認</a>
-        <a href="#/review" className={page === 'review' ? 'active' : ''}>動画確認</a>
+        {PAGES.map((item) => (
+          <a key={item.page} href={item.hash} className={page === item.page ? 'active' : ''}>{item.label}</a>
+        ))}
       </nav>
       <div hidden={page !== 'preprocess'}>
       <section id="upload">

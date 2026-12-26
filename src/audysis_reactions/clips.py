@@ -5,14 +5,12 @@ from pathlib import Path
 import cv2
 import numpy as np
 import pandas as pd
-from audysis_reactions.face_parsing import crop_matrix
+from audysis_reactions.face_parsing import crop_matrix, crop_square
 from audysis_reactions.face_parts import face_box, row_points, FACE_BOX_POINTS, FACE_CROP_SCALE
-from audysis_reactions.output import write_output
+from audysis_reactions.output import FPS, output_path_for, save_csv, write_output
 from audysis_reactions.pipeline import video_paths
-from audysis_reactions.session import find_session_video, session_dir, locked_db
-from audysis_reactions.video import BLENDSHAPE_COLUMNS, VIDEO_ENCODE_ARGS
-
-FPS = 30
+from audysis_reactions.session import find_row, find_session_video, session_dir, locked_db
+from audysis_reactions.video import detected, open_video, BLENDSHAPE_COLUMNS, VIDEO_ENCODE_ARGS
 
 CLIP_MIN_SEC = 2.0
 CLIP_MAX_SEC = 4.0
@@ -25,7 +23,7 @@ MIN_FACE_RATE = 0.8
 NEGATIVE_RATIO = 0.2
 NEGATIVE_SEC = 3.0
 NEGATIVE_STEP_SEC = 0.5
-NEGATIVE_MARGIN_SEC = 1.0
+NEGATIVE_MARGINS_SEC = (1.0, 0.0)
 RANDOM_SEED = 0
 
 FACE_IMAGE_COUNT = 4
@@ -37,12 +35,11 @@ CLIP_COLUMNS = ["clip_id", "start_frame", "end_frame", "start_ms", "end_ms", "ra
                 "motion_score", "face_rate", "clip_path", "face_images"]
 
 
+clips_output_path = output_path_for("-clips.csv")
+
 def target_paths(target: dict) -> tuple[dict, Path]:
     video = find_session_video(target["session_id"], "listener")
     return video, session_dir(target["session_name"]) / "listener" / "clips"
-
-def clips_output_path(video_name: str, output_dir: Path) -> Path:
-    return output_dir / (Path(video_name).stem + "-clips.csv")
 
 def output_path(target: dict) -> Path:
     video, output_dir = target_paths(target)
@@ -50,9 +47,6 @@ def output_path(target: dict) -> Path:
 
 def load_models() -> None:
     return None
-
-def unload_models(model: None):
-    pass
 
 #各場面での通常時(中央値)差
 def robust_score(values: pd.Series) -> pd.Series:
@@ -104,24 +98,32 @@ def positive_ranges(active: np.ndarray, success: np.ndarray, total: int) -> list
         ranges += [piece for piece in fit_range(start, end, total) if face_rate(success, *piece) >= MIN_FACE_RATE]
     return ranges
 
-def negative_ranges(active: np.ndarray, success: np.ndarray, positives: list[tuple[int, int]], total: int) -> list[tuple[int, int]]:
+def negative_target(positive_count: int) -> int:
+    return int(np.ceil(positive_count * NEGATIVE_RATIO))
+
+def negative_starts(active: np.ndarray, success: np.ndarray, positives: list[tuple[int, int]], total: int, margin: int) -> list[int]:
     length = int(NEGATIVE_SEC * FPS)
-    margin = int(NEGATIVE_MARGIN_SEC * FPS)
     blocked = active.copy()
     for start, end in positives:
         blocked[max(start - margin, 0):end + margin + 1] = True
 
-    candidates = [
+    return [
         start for start in range(0, total - length + 1, int(NEGATIVE_STEP_SEC * FPS))
         if not blocked[start:start + length].any() and face_rate(success, start, start + length - 1) >= MIN_FACE_RATE
     ]
-    count = int(np.ceil(len(positives) * NEGATIVE_RATIO))
+
+#動きのないコマを切り出す
+def negative_ranges(active: np.ndarray, success: np.ndarray, positives: list[tuple[int, int]], total: int) -> list[tuple[int, int]]:
+    length = int(NEGATIVE_SEC * FPS)
+    count = negative_target(len(positives))
     chosen = []
-    for start in np.random.default_rng(RANDOM_SEED).permutation(candidates):
-        if len(chosen) >= count:
-            break
-        if all(abs(int(start) - other) >= length for other in chosen):
-            chosen.append(int(start))
+    for margin_sec in NEGATIVE_MARGINS_SEC:
+        candidates = negative_starts(active, success, positives, total, int(margin_sec * FPS))
+        for start in np.random.default_rng(RANDOM_SEED).permutation(candidates):
+            if len(chosen) >= count:
+                break
+            if all(abs(int(start) - other) >= length for other in chosen):
+                chosen.append(int(start))
     return [(start, start + length - 1) for start in sorted(chosen)]
 
 #顔の画像を切り出すコマを選ぶ
@@ -136,14 +138,11 @@ def crop_face(frame: np.ndarray, record: dict) -> np.ndarray | None:
         return None
     center, size = box
     matrix = crop_matrix(center, size * FACE_CROP_SCALE, FACE_IMAGE_SIZE)
-    return cv2.warpAffine(frame, matrix, (FACE_IMAGE_SIZE, FACE_IMAGE_SIZE), flags = cv2.INTER_LINEAR, borderValue = (0, 0, 0))
+    return crop_square(frame, matrix, FACE_IMAGE_SIZE)
 
 #顔の画像を切り出し、クリップを作る
 def save_face_images(fps_path: Path, records: list[dict], requests: dict[int, list[Path]]):
-    cap = cv2.VideoCapture(str(fps_path))
-    if not cap.isOpened():
-        raise ValueError("30fpsの動画を開けませんでした")
-    try:
+    with open_video(fps_path, "30fpsの動画を開けませんでした") as cap:
         for index in range(max(requests, default = -1) + 1):
             ret, frame = cap.read()
             if not ret:
@@ -156,8 +155,6 @@ def save_face_images(fps_path: Path, records: list[dict], requests: dict[int, li
             data = cv2.imencode(".jpg", image)[1].tobytes()
             for path in requests[index]:
                 path.write_bytes(data)
-    finally:
-        cap.release()
 
 def write_clip(fps_path: Path, start_ms: int, frame_count: int, path: Path):
     with write_output(path) as temp_path:
@@ -176,8 +173,8 @@ def write_clip(fps_path: Path, start_ms: int, frame_count: int, path: Path):
 def record_clips(video_id: str, clips: list[dict]):
     with locked_db() as db:
         for clip in clips:
-            key = [video_id, clip["start_frame"], clip["end_frame"]]
-            row = next(db["clips"].rows_where("video_id = ? and start_frame = ? and end_frame = ?", key), None)
+            row = find_row(db, "clips", video_id = video_id,
+                           start_frame = clip["start_frame"], end_frame = clip["end_frame"])
             if row is None:
                 clip["clip_id"] = uuid.uuid4().hex
                 db["clips"].insert({"id": clip["clip_id"], "video_id": video_id, "start_frame": clip["start_frame"],
@@ -200,7 +197,7 @@ def run_clips(model: None, target: dict, progress):
     records = df.to_dict("records")
     total = len(df)
 
-    success = (df["success"].astype(str) == "True").to_numpy()
+    success = detected(df).to_numpy()
     score = motion_score(df)
     active = (score > ACTIVE_SCORE).to_numpy() & success
 
@@ -240,5 +237,4 @@ def run_clips(model: None, target: dict, progress):
         clip["face_images"] = "|".join(path.relative_to(output_dir).as_posix() for path in clip["face_paths"] if path.exists())
         progress(i + 1, len(clips))
 
-    with write_output(clips_output_path(video_name, output_dir)) as temp_path:
-        pd.DataFrame(clips, columns = CLIP_COLUMNS).to_csv(temp_path, index = False)
+    save_csv(pd.DataFrame(clips, columns = CLIP_COLUMNS), clips_output_path(video_name, output_dir))
